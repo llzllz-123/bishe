@@ -1,0 +1,11 @@
+{
+  "browser": {
+    "mode": "launch",
+    "headless": true,
+    "executable_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+  },
+  "start_url": { "url": "https://www.zhaopin.com/jobs/?jl=763&kw=Java" },
+  "actions": [
+    { "action": "wait_for_timeout", "step_id": "wait1", "duration_ms": 6000 }
+  ]
+}
