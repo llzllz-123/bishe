@@ -1,0 +1,5 @@
+﻿StrategyCode,StrategyName,Precision@5,Precision@10,Recall@5,Recall@10,NDCG@5,NDCG@10,MRR,Qualified@5,AvgLatencyMs,P95LatencyMs
+KEYWORD_ONLY,Baseline A：纯关键词文本检索（无向量/无词典归一化）,0.7667,0.4667,0.7000,0.8500,0.8721,0.8756,1.0000,0.9333,5.07,7.35
+VECTOR_ONLY,Baseline B：纯 bge-m3 语义向量匹配,0.8000,0.4500,0.7333,0.8222,0.9096,0.8845,1.0000,0.9000,0.42,0.67
+WEIGHTED_NO_CONSTRAINT,消融实验：六维加权（无软硬约束降权）,0.8667,0.5000,0.7889,0.9111,0.9230,0.9277,1.0000,0.9333,3.09,5.88
+OURS_SIX_DIM_HYBRID,本文方案：bge-m3 + 六维加权 + 软硬约束融合,0.8667,0.5000,0.7889,0.9111,0.9304,0.9320,1.0000,0.9333,2.63,3.80

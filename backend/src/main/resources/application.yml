@@ -1,0 +1,81 @@
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      enabled: true
+      force: true
+
+spring:
+  application:
+    name: resume-match-backend
+  config:
+    import:
+      - optional:file:../.env[.properties]
+      - optional:file:.env[.properties]
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/resume_match_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 12
+      minimum-idle: 4
+      connection-timeout: 15000
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 3000ms
+  servlet:
+    multipart:
+      max-file-size: 15MB
+      max-request-size: 20MB
+  ai:
+    chat:
+      client:
+        enabled: false
+    deepseek:
+      api-key: ${DEEPSEEK_API_KEY:placeholder-key}
+      base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          model: ${DEEPSEEK_MODEL:deepseek-chat}
+          temperature: 0.1
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+      chat:
+        options:
+          model: ${OLLAMA_FALLBACK_CHAT_MODEL:qwen2.5:7b}
+          temperature: 0.1
+      embedding:
+        options:
+          model: ${OLLAMA_EMBEDDING_MODEL:bge-m3:latest}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+  global-config:
+    db-config:
+      id-type: auto
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:dev-only-local-jwt-secret-please-override-in-env}
+    expire-hours: 72
+  storage:
+    upload-dir: ${STORAGE_UPLOAD_DIR:./uploads}
+  ocr:
+    tesseract-cmd: ${TESSERACT_CMD:C:/Program Files/Tesseract-OCR/tesseract.exe}
+    tessdata-path: ${TESSERACT_DATA_PATH:C:/Program Files/Tesseract-OCR/tessdata}
+    languages: chi_sim+eng
+  ai:
+    deepseek-api-key: ${DEEPSEEK_API_KEY:}
+    timeout-seconds: 45
+
+logging:
+  level:
+    com.bishe.resume: INFO
+    org.springframework.ai: WARN

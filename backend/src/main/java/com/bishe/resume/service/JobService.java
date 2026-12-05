@@ -1,0 +1,355 @@
+package com.bishe.resume.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.bishe.resume.common.BusinessException;
+import com.bishe.resume.common.JsonUtil;
+import com.bishe.resume.config.CurrentUser;
+import com.bishe.resume.dto.JdParseResponseVO;
+import com.bishe.resume.dto.JobDetailVO;
+import com.bishe.resume.dto.JobSaveRequest;
+import com.bishe.resume.entity.Company;
+import com.bishe.resume.entity.Job;
+import com.bishe.resume.entity.JobApplication;
+import com.bishe.resume.entity.JobSkill;
+import com.bishe.resume.entity.SysUser;
+import com.bishe.resume.entity.UserJobBehavior;
+import com.bishe.resume.mapper.CompanyMapper;
+import com.bishe.resume.mapper.JobApplicationMapper;
+import com.bishe.resume.mapper.JobMapper;
+import com.bishe.resume.mapper.JobSkillMapper;
+import com.bishe.resume.mapper.SysUserMapper;
+import com.bishe.resume.mapper.UserJobBehaviorMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+@RequiredArgsConstructor
+public class JobService {
+    private final JobMapper jobMapper;
+    private final JobSkillMapper jobSkillMapper;
+    private final CompanyMapper companyMapper;
+    private final SysUserMapper sysUserMapper;
+    private final UserJobBehaviorMapper behaviorMapper;
+    private final JobApplicationMapper jobApplicationMapper;
+    private final SkillNormalizationService skillNormalizationService;
+    private final JobProfileService jobProfileService;
+    private final AiGatewayService aiGatewayService;
+    private final JobCategoryService jobCategoryService;
+
+    public Map<String, Object> searchJobs(
+            String keyword, String city, String categoryGroup, String category, String jobType,
+            String sourcePlatform, Integer degreeLevel, Integer salaryMin, Integer page, Integer size,
+            CurrentUser currentUser) {
+        int p = page == null || page < 1 ? 1 : page;
+        int s = size == null || size < 1 || size > 100 ? 12 : size;
+
+        LambdaQueryWrapper<Job> qw = new LambdaQueryWrapper<>();
+        qw.eq(Job::getStatus, "PUBLISHED");
+        if (keyword != null && !keyword.isBlank()) {
+            String kw = keyword.trim();
+            qw.and(w -> w.like(Job::getTitle, kw)
+                    .or().like(Job::getDescription, kw)
+                    .or().like(Job::getRequirements, kw)
+                    .or().like(Job::getCategoryGroup, kw)
+                    .or().like(Job::getCategory, kw));
+        }
+        if (city != null && !city.isBlank() && !"全部".equals(city)) {
+            qw.eq(Job::getCity, city.trim());
+        }
+        if (categoryGroup != null && !categoryGroup.isBlank() && !"全部".equals(categoryGroup)) {
+            qw.eq(Job::getCategoryGroup, categoryGroup.trim());
+        }
+        if (category != null && !category.isBlank() && !"全部".equals(category)) {
+            qw.eq(Job::getCategory, category.trim());
+        }
+        if (jobType != null && !jobType.isBlank() && !"ALL".equalsIgnoreCase(jobType)) {
+            qw.eq(Job::getJobType, jobType.trim().toUpperCase(Locale.ROOT));
+        }
+        if (sourcePlatform != null && !sourcePlatform.isBlank() && !"ALL".equalsIgnoreCase(sourcePlatform)) {
+            if ("ONLINE".equalsIgnoreCase(sourcePlatform)) {
+                qw.ne(Job::getSourcePlatform, "LOCAL");
+            } else {
+                qw.eq(Job::getSourcePlatform, sourcePlatform.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        if (degreeLevel != null && degreeLevel > 0) {
+            qw.le(Job::getDegreeLevel, degreeLevel);
+        }
+        if (salaryMin != null && salaryMin > 0) {
+            qw.ge(Job::getSalaryMax, salaryMin);
+        }
+        qw.orderByDesc(Job::getPublishedAt).orderByDesc(Job::getId);
+
+        Page<Job> result = jobMapper.selectPage(new Page<>(p, s), qw);
+        List<JobDetailVO> records = enrichJobs(result.getRecords(), currentUser);
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("records", records);
+        resp.put("total", result.getTotal());
+        resp.put("page", p);
+        resp.put("size", s);
+        return resp;
+    }
+
+    public JobDetailVO getDetail(Long jobId, CurrentUser currentUser) {
+        Job job = jobMapper.selectById(jobId);
+        if (job == null) {
+            throw new BusinessException(404, "岗位不存在");
+        }
+        job.setViewCount((job.getViewCount() == null ? 0 : job.getViewCount()) + 1);
+        jobMapper.updateById(job);
+        if (currentUser != null && "STUDENT".equals(currentUser.getRole())) {
+            recordBehavior(currentUser.getUserId(), jobId, "VIEW");
+        }
+        return enrichJobs(List.of(job), currentUser).get(0);
+    }
+
+    public List<JobDetailVO> listMyHrJobs(CurrentUser hr) {
+        List<Job> jobs = jobMapper.selectList(new LambdaQueryWrapper<Job>()
+                .eq(Job::getHrUserId, hr.getUserId())
+                .orderByDesc(Job::getUpdatedAt));
+        return enrichJobs(jobs, hr);
+    }
+
+    public JdParseResponseVO parseJd(String rawText) {
+        JdParseResponseVO res = aiGatewayService.parseJobDescription(rawText);
+        if (res != null && res.getDraft() != null) {
+            String[] pair = jobCategoryService.resolveCategoryPair(
+                    res.getDraft().getCategoryGroup(), res.getDraft().getCategory(),
+                    res.getDraft().getTitle() + " " + rawText);
+            res.getDraft().setCategoryGroup(pair[0]);
+            res.getDraft().setCategory(pair[1]);
+        }
+        return res;
+    }
+
+    @Transactional
+    public JobDetailVO saveJob(Long id, JobSaveRequest req, CurrentUser hr) {
+        if (!"HR".equals(hr.getRole()) && !"ADMIN".equals(hr.getRole())) {
+            throw new BusinessException(403, "仅企业HR或管理员可发布岗位");
+        }
+        SysUser hrUser = sysUserMapper.selectById(hr.getUserId());
+        Long companyId = hrUser != null && hrUser.getCompanyId() != null ? hrUser.getCompanyId() : 1L;
+
+        Job job;
+        if (id == null) {
+            job = new Job();
+            job.setCompanyId(companyId);
+            job.setHrUserId(hr.getUserId());
+            job.setStatus("ADMIN".equals(hr.getRole()) ? "PUBLISHED" : "PENDING_REVIEW");
+            job.setSourcePlatform("LOCAL");
+            job.setExternalId("");
+            job.setSourceUrl("");
+            job.setViewCount(0);
+            job.setApplyCount(0);
+            job.setPublishedAt(LocalDateTime.now());
+        } else {
+            job = jobMapper.selectById(id);
+            if (job == null) throw new BusinessException(404, "岗位不存在");
+            if (!"ADMIN".equals(hr.getRole()) && !Objects.equals(job.getHrUserId(), hr.getUserId())) {
+                throw new BusinessException(403, "无权修改其他HR发布的岗位");
+            }
+        }
+
+        job.setTitle(req.getTitle().trim());
+        job.setJobType(req.getJobType().trim().toUpperCase(Locale.ROOT));
+        String[] resolvedCat = jobCategoryService.resolveCategoryPair(
+                req.getCategoryGroup(), req.getCategory(), req.getTitle() + " " + req.getDescription());
+        job.setCategoryGroup(resolvedCat[0]);
+        job.setCategory(req.getCategory() != null && !req.getCategory().isBlank() ? req.getCategory().trim() : resolvedCat[1]);
+        job.setCity(req.getCity().trim());
+        job.setDistrict(req.getDistrict() == null ? "" : req.getDistrict().trim());
+        job.setAddress(req.getAddress() == null ? "" : req.getAddress().trim());
+        job.setSalaryMin(req.getSalaryMin());
+        job.setSalaryMax(Math.max(req.getSalaryMin(), req.getSalaryMax()));
+        job.setSalaryMonths(req.getSalaryMonths() == null ? 13 : req.getSalaryMonths());
+        job.setDegreeLevel(req.getDegreeLevel() == null ? 2 : req.getDegreeLevel());
+        job.setDegreeName(degreeLevelToName(job.getDegreeLevel()));
+        job.setExpMinYears(req.getExpMinYears() == null ? 0 : req.getExpMinYears());
+        job.setExpMaxYears(req.getExpMaxYears() == null ? 2 : req.getExpMaxYears());
+        job.setExpLabel(req.getExpLabel() == null || req.getExpLabel().isBlank()
+                ? (job.getExpMinYears() == 0 ? "应届生/校招" : job.getExpMinYears() + "-" + job.getExpMaxYears() + "年")
+                : req.getExpLabel().trim());
+        job.setWelfareTagsJson(JsonUtil.toJson(req.getWelfareTags()));
+        if (req.getSemanticTags() != null && !req.getSemanticTags().isEmpty()) {
+            job.setSemanticTagsJson(JsonUtil.toJson(req.getSemanticTags()));
+        }
+        job.setDescription(req.getDescription().trim());
+        job.setRequirements(req.getRequirements().trim());
+        job.setContentHash(JsonUtil.sha256(job.getTitle() + "|" + job.getDescription() + "|" + job.getRequirements()));
+
+        if (id == null) {
+            jobMapper.insert(job);
+        } else {
+            jobMapper.updateById(job);
+            jobSkillMapper.delete(new LambdaQueryWrapper<JobSkill>().eq(JobSkill::getJobId, id));
+        }
+
+        Set<String> seen = new HashSet<>();
+        List<String> reqSkills = req.getRequiredSkills() == null ? List.of() : req.getRequiredSkills();
+        List<String> prefSkills = req.getPreferredSkills() == null ? List.of() : req.getPreferredSkills();
+
+        // If HR left skills empty, auto-extract from JD text via dictionary
+        if (reqSkills.isEmpty() && prefSkills.isEmpty()) {
+            var extracted = skillNormalizationService.extractFromText(job.getTitle() + "\n" + job.getRequirements());
+            for (var ns : extracted) {
+                if (seen.add(ns.getNormalizedName())) {
+                    JobSkill js = new JobSkill();
+                    js.setJobId(job.getId());
+                    js.setSkillId(ns.getSkillId());
+                    js.setRawName(ns.getRawName());
+                    js.setNormalizedName(ns.getNormalizedName());
+                    js.setRequirementType("REQUIRED");
+                    js.setWeight(ns.getWeight());
+                    jobSkillMapper.insert(js);
+                }
+            }
+        } else {
+            insertJobSkills(job.getId(), reqSkills, "REQUIRED", seen);
+            insertJobSkills(job.getId(), prefSkills, "PREFERRED", seen);
+        }
+
+        // Refresh job profile hash, semantic tags, bge-m3 vector and evict match caches
+        jobProfileService.rebuildJobEmbedding(job.getId());
+        Job refreshed = jobMapper.selectById(job.getId());
+        return enrichJobs(List.of(refreshed != null ? refreshed : job), hr).get(0);
+    }
+
+    public void updateJobStatus(Long jobId, String status, CurrentUser hr) {
+        Job job = jobMapper.selectById(jobId);
+        if (job == null) throw new BusinessException(404, "岗位不存在");
+        if (!"ADMIN".equals(hr.getRole()) && !Objects.equals(job.getHrUserId(), hr.getUserId())) {
+            throw new BusinessException(403, "无权操作该岗位");
+        }
+        String target = status.trim().toUpperCase(Locale.ROOT);
+        if (!List.of("PUBLISHED", "OFFLINE", "PENDING_REVIEW").contains(target)) {
+            throw new BusinessException(400, "非法状态");
+        }
+        job.setStatus(target);
+        if ("PUBLISHED".equals(target)) {
+            job.setPublishedAt(LocalDateTime.now());
+        }
+        jobMapper.updateById(job);
+        jobProfileService.evictAllMatchCaches();
+    }
+
+    public boolean toggleBehavior(Long userId, Long jobId, String action) {
+        String act = action.trim().toUpperCase(Locale.ROOT);
+        if (!List.of("FAVORITE", "DISLIKE").contains(act)) {
+            throw new BusinessException(400, "不支持的行为类型");
+        }
+        LambdaQueryWrapper<UserJobBehavior> qw = new LambdaQueryWrapper<UserJobBehavior>()
+                .eq(UserJobBehavior::getUserId, userId)
+                .eq(UserJobBehavior::getJobId, jobId)
+                .eq(UserJobBehavior::getAction, act);
+        UserJobBehavior existing = behaviorMapper.selectOne(qw);
+        if (existing != null) {
+            behaviorMapper.deleteById(existing.getId());
+            if ("DISLIKE".equals(act)) jobProfileService.evictAllMatchCaches();
+            return false;
+        }
+        UserJobBehavior b = new UserJobBehavior();
+        b.setUserId(userId);
+        b.setJobId(jobId);
+        b.setAction(act);
+        behaviorMapper.insert(b);
+        if ("DISLIKE".equals(act)) jobProfileService.evictAllMatchCaches();
+        return true;
+    }
+
+    public void recordBehavior(Long userId, Long jobId, String action) {
+        Long cnt = behaviorMapper.selectCount(new LambdaQueryWrapper<UserJobBehavior>()
+                .eq(UserJobBehavior::getUserId, userId)
+                .eq(UserJobBehavior::getJobId, jobId)
+                .eq(UserJobBehavior::getAction, action));
+        if (cnt == 0) {
+            UserJobBehavior b = new UserJobBehavior();
+            b.setUserId(userId);
+            b.setJobId(jobId);
+            b.setAction(action);
+            behaviorMapper.insert(b);
+        }
+    }
+
+    public List<JobDetailVO> enrichJobs(List<Job> jobs, CurrentUser currentUser) {
+        if (jobs == null || jobs.isEmpty()) return Collections.emptyList();
+        Set<Long> jobIds = jobs.stream().map(Job::getId).collect(Collectors.toSet());
+        Set<Long> companyIds = jobs.stream().map(Job::getCompanyId).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<Long> hrIds = jobs.stream().map(Job::getHrUserId).filter(Objects::nonNull).collect(Collectors.toSet());
+
+        Map<Long, Company> companyMap = companyIds.isEmpty() ? Map.of() :
+                companyMapper.selectBatchIds(companyIds).stream().collect(Collectors.toMap(Company::getId, c -> c));
+        Map<Long, SysUser> hrMap = hrIds.isEmpty() ? Map.of() :
+                sysUserMapper.selectBatchIds(hrIds).stream().collect(Collectors.toMap(SysUser::getId, u -> u));
+
+        Map<Long, List<JobSkill>> skillMap = jobSkillMapper.selectList(
+                new LambdaQueryWrapper<JobSkill>().in(JobSkill::getJobId, jobIds)
+        ).stream().collect(Collectors.groupingBy(JobSkill::getJobId));
+
+        Set<Long> favJobIds = new HashSet<>();
+        Set<Long> appliedJobIds = new HashSet<>();
+        if (currentUser != null) {
+            behaviorMapper.selectList(new LambdaQueryWrapper<UserJobBehavior>()
+                    .eq(UserJobBehavior::getUserId, currentUser.getUserId())
+                    .eq(UserJobBehavior::getAction, "FAVORITE")
+                    .in(UserJobBehavior::getJobId, jobIds))
+                    .forEach(b -> favJobIds.add(b.getJobId()));
+            jobApplicationMapper.selectList(new LambdaQueryWrapper<JobApplication>()
+                    .eq(JobApplication::getStudentUserId, currentUser.getUserId())
+                    .in(JobApplication::getJobId, jobIds))
+                    .forEach(a -> appliedJobIds.add(a.getJobId()));
+        }
+
+        List<JobDetailVO> out = new ArrayList<>();
+        for (Job j : jobs) {
+            j.setEmbeddingJson(null); // Never leak giant vector payload in list responses
+            JobDetailVO vo = new JobDetailVO();
+            vo.setJob(j);
+            vo.setCompany(companyMap.get(j.getCompanyId()));
+            SysUser hr = hrMap.get(j.getHrUserId());
+            vo.setHrName(hr == null ? "招聘负责人" : hr.getRealName());
+            vo.setHrTitle(hr == null || hr.getHrTitle() == null || hr.getHrTitle().isBlank() ? "HR" : hr.getHrTitle());
+            vo.setWelfareTags(JsonUtil.parseStringList(j.getWelfareTagsJson()));
+            vo.setSemanticTags(JsonUtil.parseStringList(j.getSemanticTagsJson()));
+            List<JobSkill> js = skillMap.getOrDefault(j.getId(), Collections.emptyList());
+            vo.setRequiredSkills(js.stream().filter(x -> "REQUIRED".equals(x.getRequirementType())).toList());
+            vo.setPreferredSkills(js.stream().filter(x -> !"REQUIRED".equals(x.getRequirementType())).toList());
+            vo.setFavorited(favJobIds.contains(j.getId()));
+            vo.setApplied(appliedJobIds.contains(j.getId()));
+            out.add(vo);
+        }
+        return out;
+    }
+
+    private void insertJobSkills(Long jobId, List<String> rawSkills, String type, Set<String> seen) {
+        for (String raw : rawSkills) {
+            if (raw == null || raw.isBlank()) continue;
+            var ns = skillNormalizationService.normalize(raw);
+            if (seen.add(ns.getNormalizedName())) {
+                JobSkill js = new JobSkill();
+                js.setJobId(jobId);
+                js.setSkillId(ns.getSkillId());
+                js.setRawName(ns.getRawName());
+                js.setNormalizedName(ns.getNormalizedName());
+                js.setRequirementType(type);
+                js.setWeight(ns.getWeight());
+                jobSkillMapper.insert(js);
+            }
+        }
+    }
+
+    public static String degreeLevelToName(int level) {
+        return switch (level) {
+            case 1 -> "大专";
+            case 3 -> "硕士";
+            case 4 -> "博士";
+            default -> "本科";
+        };
+    }
+}
