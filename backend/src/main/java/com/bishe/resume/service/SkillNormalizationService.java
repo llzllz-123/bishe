@@ -112,6 +112,12 @@ public class SkillNormalizationService {
         return res;
     }
 
+    private static final Set<String> FREE_TEXT_AMBIGUOUS_KEYS = Set.of(
+            "can", "go", "c", "r", "er", "od", "td", "ad", "ie", "os", "ip", "pr", "bd",
+            "mp", "sw", "ug", "cv", "dl", "ml", "bi", "hr", "qa", "qc", "tax", "brand",
+            "sales", "growth", "lean", "招聘", "薪酬", "绩效", "薪酬福利"
+    );
+
     /**
      * Rule-based skill extraction from arbitrary text using the dictionary (used as fallback or supplement).
      */
@@ -120,12 +126,28 @@ public class SkillNormalizationService {
         String lower = text.toLowerCase(Locale.ROOT);
         Map<String, NormalizedSkill> found = new LinkedHashMap<>();
 
+        // Special case for Go language: require explicit Golang / Go语言 / capitalized Go token (not lowercase English verb "go to")
+        SkillDict goDict = aliasToSkill.get("golang") != null ? aliasToSkill.get("golang") : aliasToSkill.get("go");
+        if (goDict != null && Pattern.compile("(?<![A-Za-z0-9])(Golang|golang|Go\\s*语言|Go\\s*后端|Go\\s*全栈|Go\\s*开发|GO)(?![A-Za-z0-9])|(?<![A-Za-z0-9_])Go(?![a-z0-9_])").matcher(text).find()) {
+            // Exclude common English Title-Case phrases like "Go to", "Go live", "Go beyond", "Go market"
+            if (!Pattern.compile("\\bGo\\s+(to|live|beyond|ahead|through|with|into|global|market|further)\\b").matcher(text).find()
+                    || text.toLowerCase(Locale.ROOT).contains("golang")) {
+                NormalizedSkill ns = new NormalizedSkill();
+                ns.setSkillId(goDict.getId());
+                ns.setRawName(goDict.getCanonicalName());
+                ns.setNormalizedName(goDict.getCanonicalName());
+                ns.setCategory(goDict.getCategory());
+                ns.setWeight(goDict.getHotWeight());
+                found.put(goDict.getCanonicalName(), ns);
+            }
+        }
+
         for (Map.Entry<String, SkillDict> entry : aliasToSkill.entrySet()) {
             String key = entry.getKey();
-            if (key.length() < 2) continue;
-            // Avoid matching single-letter C inside normal English words
+            if (key.length() < 2 || FREE_TEXT_AMBIGUOUS_KEYS.contains(key)) continue;
             boolean hit;
             if (key.matches("^[a-z0-9.+#/-]+$")) {
+                if (key.length() < 3 && !Set.of("js", "ts", "vue", "c#", "c++").contains(key)) continue;
                 Pattern p = Pattern.compile("(?<![a-z0-9])" + Pattern.quote(key) + "(?![a-z0-9])");
                 hit = p.matcher(lower).find();
             } else {

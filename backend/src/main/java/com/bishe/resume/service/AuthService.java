@@ -12,28 +12,76 @@ import com.bishe.resume.entity.SysUser;
 import com.bishe.resume.mapper.CompanyMapper;
 import com.bishe.resume.mapper.SysUserMapper;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
+import java.util.Locale;
+
 @Service
 @RequiredArgsConstructor
 public class AuthService {
+    private static final String LOGIN_FAIL_PREFIX = "auth:login:fail:";
+    private static final int MAX_LOGIN_FAILURES = 6;
+    private static final Duration LOCK_DURATION = Duration.ofMinutes(5);
+
     private final SysUserMapper sysUserMapper;
     private final CompanyMapper companyMapper;
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
+    private final StringRedisTemplate redisTemplate;
 
     public AuthResponse login(LoginRequest req) {
+        String uname = req.getUsername().trim();
+        String failKey = LOGIN_FAIL_PREFIX + uname.toLowerCase(Locale.ROOT);
+        int currentFails = getLoginFailCount(failKey);
+        if (currentFails >= MAX_LOGIN_FAILURES) {
+            throw new BusinessException(429, "密码连续错误次数过多，账号已临时锁定 5 分钟，请稍后再试");
+        }
+
         SysUser user = sysUserMapper.selectOne(new LambdaQueryWrapper<SysUser>()
-                .eq(SysUser::getUsername, req.getUsername().trim()));
+                .eq(SysUser::getUsername, uname));
         if (user == null || !passwordEncoder.matches(req.getPassword(), user.getPasswordHash())) {
+            int afterFails = incrementLoginFailCount(failKey);
+            if (afterFails >= MAX_LOGIN_FAILURES) {
+                throw new BusinessException(429, "密码连续错误次数过多，账号已临时锁定 5 分钟，请稍后再试");
+            }
             throw new BusinessException(400, "用户名或密码错误");
         }
+        clearLoginFailCount(failKey);
         if (user.getStatus() == null || user.getStatus() != 1) {
             throw new BusinessException(403, "账号已被禁用，请联系管理员");
         }
         return buildAuthResponse(user);
+    }
+
+    private int getLoginFailCount(String key) {
+        try {
+            String val = redisTemplate.opsForValue().get(key);
+            return val == null ? 0 : Integer.parseInt(val.trim());
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private int incrementLoginFailCount(String key) {
+        try {
+            Long cnt = redisTemplate.opsForValue().increment(key);
+            if (cnt != null && cnt == 1L) {
+                redisTemplate.expire(key, LOCK_DURATION);
+            }
+            return cnt == null ? 1 : cnt.intValue();
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
+    private void clearLoginFailCount(String key) {
+        try {
+            redisTemplate.delete(key);
+        } catch (Exception ignored) {}
     }
 
     @Transactional

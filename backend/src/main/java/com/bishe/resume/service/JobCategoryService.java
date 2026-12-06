@@ -9,6 +9,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -83,6 +84,14 @@ public class JobCategoryService {
      * Resolves an exact valid [categoryGroup, category] pair from hints and free text.
      */
     public String[] resolveCategoryPair(String groupHint, String categoryHint, String text) {
+        return resolveCategoryPairWithTitle(groupHint, categoryHint, "", text);
+    }
+
+    /**
+     * Title-weighted category resolver: job title & explicit categoryHint carry 4x weight over body text,
+     * and ASCII terms use strict word boundaries to avoid false positives (e.g. "their"->hr, "maintain"->ai, "require"->ui).
+     */
+    public String[] resolveCategoryPairWithTitle(String groupHint, String categoryHint, String title, String bodyText) {
         List<JobCategory> all = categoryMapper.selectList(
                 new LambdaQueryWrapper<JobCategory>().orderByAsc(JobCategory::getSortOrder));
         Map<Long, JobCategory> byId = all.stream().collect(Collectors.toMap(JobCategory::getId, c -> c));
@@ -100,33 +109,22 @@ public class JobCategoryService {
             }
         }
 
-        // 2. Keyword score against all level-2 sub-categories
-        String corpus = ((groupHint == null ? "" : groupHint) + " "
-                + (categoryHint == null ? "" : categoryHint) + " "
-                + (text == null ? "" : text)).toLowerCase(Locale.ROOT);
+        String headLower = ((title == null ? "" : title) + " " + (categoryHint == null ? "" : categoryHint)).toLowerCase(Locale.ROOT);
+        String bodyLower = ((groupHint == null ? "" : groupHint) + " " + (bodyText == null ? "" : bodyText)).toLowerCase(Locale.ROOT);
 
         JobCategory best = null;
         int bestScore = 0;
         for (JobCategory c : level2) {
-            int score = 0;
-            String nameLower = c.getName().toLowerCase(Locale.ROOT);
-            if (corpus.contains(nameLower)) score += 6;
-            if (c.getSearchKeywords() != null) {
-                for (String kw : c.getSearchKeywords().toLowerCase(Locale.ROOT).split("\\s+")) {
-                    if (kw.length() >= 2 && corpus.contains(kw)) {
-                        score += kw.length() >= 4 ? 3 : 2;
-                    }
-                }
-            }
-            // Extra Chinese domain triggers
-            score += chineseRuleBonus(c.getCode(), corpus);
+            int headScore = scoreCategoryAgainstText(c, headLower);
+            int bodyScore = scoreCategoryAgainstText(c, bodyLower);
+            int score = headScore * 4 + bodyScore;
             if (score > bestScore) {
                 bestScore = score;
                 best = c;
             }
         }
 
-        if (best != null && bestScore >= 2) {
+        if (best != null && bestScore >= 3) {
             JobCategory parent = byId.get(best.getParentId());
             return new String[]{parent != null ? parent.getName() : "互联网与IT技术", best.getName()};
         }
@@ -176,59 +174,75 @@ public class JobCategoryService {
         return "software engineer";
     }
 
+    private int scoreCategoryAgainstText(JobCategory c, String lowerText) {
+        if (lowerText == null || lowerText.isBlank()) return 0;
+        int score = 0;
+        String nameLower = c.getName().toLowerCase(Locale.ROOT);
+        if (containsTerm(lowerText, nameLower)) score += 6;
+        if (c.getSearchKeywords() != null) {
+            for (String kw : c.getSearchKeywords().toLowerCase(Locale.ROOT).split("\\s+")) {
+                if (kw.length() >= 2 && containsTerm(lowerText, kw)) {
+                    score += kw.length() >= 4 ? 3 : 2;
+                }
+            }
+        }
+        score += chineseRuleBonus(c.getCode(), lowerText);
+        return score;
+    }
+
     private int chineseRuleBonus(String code, String s) {
         return switch (code) {
-            case "ACC_GL" -> countAny(s, "会计", "总账", "报税", "凭证", "用友", "金蝶", "财务专员");
-            case "ACC_FPNA" -> countAny(s, "财务分析", "财务bp", "预算", "sap fico", "经营分析");
-            case "ACC_AUDIT" -> countAny(s, "审计", "底稿", "ipo", "事务所", "cpa");
+            case "ACC_GL" -> countAny(s, "会计", "总账", "报税", "凭证", "用友", "金蝶", "财务专员", "accounting", "accountant", "bookkeeper");
+            case "ACC_FPNA" -> countAny(s, "财务分析", "财务bp", "预算", "sap fico", "经营分析", "financial controller", "fp&a", "financial operations", "finance manager");
+            case "ACC_AUDIT" -> countAny(s, "审计", "底稿", "ipo", "事务所", "cpa", "auditor");
             case "ACC_TAX" -> countAny(s, "税务", "纳税", "筹划");
-            case "FIN_RESEARCH" -> countAny(s, "行业研究", "行研", "估值", "券商", "研报", "wind");
-            case "FIN_QUANT" -> countAny(s, "量化", "多因子", "高频交易", "金融工程");
-            case "FIN_RISK" -> countAny(s, "风控", "反欺诈", "信贷", "评分卡", "frm");
-            case "HR_BP" -> countAny(s, "hrbp", "人力资源", "人力", "组织诊断");
-            case "HR_RECRUIT" -> countAny(s, "招聘", "猎头", "人才寻访");
-            case "HR_COMP" -> countAny(s, "薪酬", "绩效", "算薪", "社保公积金");
-            case "HR_ADMIN_EXEC" -> countAny(s, "行政", "总裁助理", "总助", "公文");
-            case "OPS_SOCIAL" -> countAny(s, "新媒体", "小红书", "抖音", "公众号", "种草");
-            case "OPS_CROSSBORDER" -> countAny(s, "跨境", "亚马逊", "amazon", "tiktok", "独立站");
-            case "OPS_ECOM" -> countAny(s, "电商运营", "淘宝", "天猫", "拼多多", "店铺运营");
-            case "MKT_GROWTH" -> countAny(s, "信息流", "投放", "千川", "获客");
-            case "MKT_PR" -> countAny(s, "品牌", "公关", "整合营销", "媒介");
-            case "SAL_KA" -> countAny(s, "大客户销售", "销售", "成单", "b2b");
-            case "SAL_CSM" -> countAny(s, "客户成功", "续费", "csm");
-            case "SAL_PRESALES" -> countAny(s, "售前", "解决方案", "标书");
-            case "SAL_SUPPORT" -> countAny(s, "客服", "客诉", "工单");
-            case "HW_EMBEDDED" -> countAny(s, "嵌入式", "stm32", "单片机", "rtos", "固件");
+            case "FIN_RESEARCH" -> countAny(s, "行业研究", "行研", "估值", "券商", "研报", "wind", "equity research");
+            case "FIN_QUANT" -> countAny(s, "量化", "多因子", "高频交易", "金融工程", "quant");
+            case "FIN_RISK" -> countAny(s, "风控", "反欺诈", "信贷", "评分卡", "frm", "risk analyst");
+            case "HR_BP" -> countAny(s, "hrbp", "人力资源", "组织诊断", "human resources", "people partner");
+            case "HR_RECRUIT" -> countAny(s, "猎头", "人才寻访", "招聘专员", "招聘经理", "recruiter", "talent acquisition");
+            case "HR_COMP" -> countAny(s, "算薪", "社保公积金", "薪酬绩效", "compensation");
+            case "HR_ADMIN_EXEC" -> countAny(s, "行政", "总裁助理", "总助", "公文", "executive assistant");
+            case "OPS_SOCIAL" -> countAny(s, "新媒体", "小红书", "抖音", "公众号", "种草", "content reviewer", "community moderator", "social media");
+            case "OPS_CROSSBORDER" -> countAny(s, "跨境", "亚马逊", "amazon", "tiktok", "独立站", "shopify");
+            case "OPS_ECOM" -> countAny(s, "电商运营", "淘宝", "天猫", "拼多多", "店铺运营", "ecommerce");
+            case "MKT_GROWTH" -> countAny(s, "信息流", "投放", "千川", "获客", "seo", "sem", "paid media");
+            case "MKT_PR" -> countAny(s, "品牌", "公关", "整合营销", "媒介", "copywriter", "copywriting", "content writer");
+            case "SAL_KA" -> countAny(s, "大客户销售", "销售代表", "成单", "b2b", "account executive");
+            case "SAL_CSM" -> countAny(s, "客户成功", "续费", "csm", "customer success");
+            case "SAL_PRESALES" -> countAny(s, "售前", "解决方案", "标书", "solutions architect", "presales");
+            case "SAL_SUPPORT" -> countAny(s, "客服", "客诉", "工单", "customer support", "produktspezialist", "support specialist");
+            case "HW_EMBEDDED" -> countAny(s, "嵌入式", "stm32", "单片机", "rtos", "固件", "embedded", "firmware");
             case "HW_ENGINEER" -> countAny(s, "硬件工程师", "pcb", "原理图", "电路");
-            case "HW_IC" -> countAny(s, "芯片", "ic设计", "verilog", "fpga", "半导体");
+            case "HW_IC" -> countAny(s, "芯片", "ic设计", "verilog", "fpga", "半导体", "asic");
             case "MFG_MECH" -> countAny(s, "机械", "solidworks", "结构设计", "autocad", "模具");
             case "MFG_ELEC" -> countAny(s, "电气", "plc", "自动化控制", "伺服");
             case "MFG_QA" -> countAny(s, "质量管理", "品质", "iso9001", "精益生产", "ipqc");
-            case "SCM_PROC" -> countAny(s, "采购", "供应商", "寻源", "比价");
-            case "SCM_LOG" -> countAny(s, "仓储", "物流", "wms", "干线");
+            case "SCM_PROC" -> countAny(s, "采购", "供应商", "寻源", "比价", "procurement");
+            case "SCM_LOG" -> countAny(s, "仓储", "物流", "wms", "干线", "logistics");
             case "SCM_TRADE" -> countAny(s, "外贸", "跟单", "报关", "船务");
-            case "MED_CRA" -> countAny(s, "临床", "cra", "crc", "gcp");
-            case "MED_BIOTECH" -> countAny(s, "生物医药", "药物研发", "hplc", "细胞", "单抗");
+            case "MED_CRA" -> countAny(s, "临床", "cra", "crc", "gcp", "clinical");
+            case "MED_BIOTECH" -> countAny(s, "生物医药", "药物研发", "hplc", "细胞", "单抗", "biotech");
             case "MED_DEVICE" -> countAny(s, "医疗器械", "nmpa", "医药代表", "药师");
-            case "EDU_TEACH" -> countAny(s, "教师", "授课", "教师资格", "中学");
-            case "EDU_TRAINER" -> countAny(s, "讲师", "实训", "编程教学");
+            case "EDU_TEACH" -> countAny(s, "教师", "授课", "教师资格", "中学", "teacher", "tutor");
+            case "EDU_TRAINER" -> countAny(s, "讲师", "实训", "编程教学", "trainer");
             case "EDU_RESEARCH" -> countAny(s, "科研助理", "课题组", "spss", "论文");
-            case "PRO_LEGAL" -> countAny(s, "法务", "律师", "合同审查", "法考", "合规");
-            case "PRO_CONSULT" -> countAny(s, "管理咨询", "战略咨询", "商业分析");
+            case "PRO_LEGAL" -> countAny(s, "法务", "律师", "合同审查", "法考", "合规", "legal", "counsel");
+            case "PRO_CONSULT" -> countAny(s, "管理咨询", "战略咨询", "商业分析", "consultant");
             case "PRO_ARCH" -> countAny(s, "建筑", "bim", "revit", "造价", "广联达", "土木");
             case "PRO_MEDIA" -> countAny(s, "编导", "节目", "纪录片", "传媒", "酒店", "门店");
-            case "DES_VIDEO" -> countAny(s, "剪辑", "premiere", "after effects", "后期");
-            case "DES_UIUX" -> countAny(s, "ui", "ux", "交互设计", "figma");
-            case "PROD_AI_PM" -> countAny(s, "ai产品", "aigc产品", "大模型产品");
-            case "PROD_PMO" -> countAny(s, "项目经理", "pmo", "pmp");
-            case "PROD_PM" -> countAny(s, "产品经理", "prd", "axure");
-            case "TECH_BACKEND" -> countAny(s, "后端", "java", "spring", "golang", "php", "服务端");
-            case "TECH_FRONTEND" -> countAny(s, "前端", "vue", "react", "web前端", "typescript");
-            case "TECH_AI" -> countAny(s, "算法", "ai", "大模型", "llm", "nlp", "rag", "pytorch", "infra");
-            case "TECH_DATA" -> countAny(s, "数据分析", "大数据", "spark", "flink", "数仓", "bi");
-            case "TECH_QA" -> countAny(s, "测试", "pytest", "jmeter", "qa");
-            case "TECH_DEVOPS" -> countAny(s, "运维", "devops", "安全", "渗透", "k8s", "sre");
-            case "TECH_MOBILE" -> countAny(s, "android", "ios", "flutter", "鸿蒙", "小程序", "移动开发");
+            case "DES_VIDEO" -> countAny(s, "剪辑", "premiere", "after effects", "后期", "video editor");
+            case "DES_UIUX" -> countAny(s, "ui/ux", "ux设计", "交互设计", "figma", "product designer", "ui designer", "ux designer");
+            case "PROD_AI_PM" -> countAny(s, "ai产品", "aigc产品", "大模型产品", "ai product manager");
+            case "PROD_PMO" -> countAny(s, "项目经理", "pmo", "pmp", "project manager");
+            case "PROD_PM" -> countAny(s, "产品经理", "prd", "axure", "product manager");
+            case "TECH_BACKEND" -> countAny(s, "后端", "java", "spring", "golang", "php", "服务端", "wordpress", "backend", "full-stack", "fullstack");
+            case "TECH_FRONTEND" -> countAny(s, "前端", "vue", "react", "web前端", "typescript", "frontend", "front-end");
+            case "TECH_AI" -> countAny(s, "算法", "大模型", "llm", "nlp", "rag", "pytorch", "ai infra", "machine learning", "deep learning");
+            case "TECH_DATA" -> countAny(s, "数据分析", "大数据", "spark", "flink", "数仓", "data analyst", "data engineer", "business intelligence");
+            case "TECH_QA" -> countAny(s, "测试", "pytest", "jmeter", "qa engineer", "sdet");
+            case "TECH_DEVOPS" -> countAny(s, "运维", "devops", "网络安全", "渗透", "k8s", "sre");
+            case "TECH_MOBILE" -> countAny(s, "android", "ios", "flutter", "鸿蒙", "小程序", "移动开发", "mobile developer");
             default -> 0;
         };
     }
@@ -236,8 +250,16 @@ public class JobCategoryService {
     private int countAny(String text, String... keys) {
         int score = 0;
         for (String k : keys) {
-            if (text.contains(k)) score += 3;
+            if (containsTerm(text, k)) score += 3;
         }
         return score;
+    }
+
+    private boolean containsTerm(String lowerText, String term) {
+        if (term == null || term.isEmpty()) return false;
+        if (term.matches("^[a-z0-9.+#/\\-\\s&]+$")) {
+            return Pattern.compile("(?<![a-z0-9])" + Pattern.quote(term) + "(?![a-z0-9])").matcher(lowerText).find();
+        }
+        return lowerText.contains(term);
     }
 }

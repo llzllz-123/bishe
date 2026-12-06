@@ -4,9 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>智聘AI · 智能简历分析与岗位推荐系统</title>
+    <style>
+      body { margin: 0; background: #f4f7f8; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .app-boot-loader { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: #0f766e; }
+      .app-boot-spinner { width: 38px; height: 38px; border: 3px solid #ccfbf1; border-top-color: #00bebd; border-radius: 50%; animation: agSpin 0.75s linear infinite; }
+      .app-boot-title { font-size: 15px; font-weight: 600; letter-spacing: 0.5px; color: #134e4a; }
+      .app-boot-sub { font-size: 12.5px; color: #64748b; }
+      @keyframes agSpin { to { transform: rotate(360deg); } }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="app-boot-loader">
+        <div class="app-boot-spinner"></div>
+        <div class="app-boot-title">智聘AI · 智能简历分析与岗位推荐系统</div>
+        <div class="app-boot-sub">正在加载全行业招聘与 AI 匹配工作台...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

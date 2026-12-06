@@ -513,10 +513,11 @@ public class JobSyncService {
                 .eq(Job::getExternalId, raw.getExternalId())
                 .last("LIMIT 1"));
 
-        String[] resolvedCat = jobCategoryService.resolveCategoryPair(
+        String[] resolvedCat = jobCategoryService.resolveCategoryPairWithTitle(
                 fallbackGroup,
                 raw.getCategoryHint(),
-                raw.getTitle() + " " + raw.getCategoryHint() + " " + String.join(" ", raw.getRawSkills()) + " " + raw.getDescription());
+                raw.getTitle(),
+                String.join(" ", raw.getRawSkills()) + " " + raw.getDescription());
 
         // Add concise Chinese category tag to English titles so students & bge-m3 match clearly
         String displayTitle = raw.getTitle();
@@ -585,7 +586,9 @@ public class JobSyncService {
         }
         for (var ns : skillNormalizationService.extractFromText(
                 displayTitle + "\n" + raw.getDescription() + "\n" + raw.getRequirements())) {
-            skillMap.putIfAbsent(ns.getNormalizedName(), ns);
+            if (isSkillCompatibleWithGroup(ns.getCategory(), resolvedCat[0], displayTitle)) {
+                skillMap.putIfAbsent(ns.getNormalizedName(), ns);
+            }
         }
 
         int idx = 0;
@@ -620,6 +623,93 @@ public class JobSyncService {
         }
 
         return new UpsertOutcome(existing == null ? "INSERTED" : "UPDATED", job);
+    }
+
+    /**
+     * Re-cleans existing online synced jobs in MySQL using updated title-weighted category inference
+     * and domain-compatible skill extraction, then refreshes embeddings and clears match caches.
+     */
+    public Map<String, Object> recleanSyncedJobs() {
+        skillNormalizationService.reloadCache();
+        List<Job> onlineJobs = jobMapper.selectList(new LambdaQueryWrapper<Job>()
+                .ne(Job::getSourcePlatform, "LOCAL"));
+        boolean mockFailure = adminService.isMockAiFailure();
+        int cleaned = 0;
+
+        for (Job job : onlineJobs) {
+            // Strip any previously appended "（旧分类）" suffix before re-inferring true category
+            String baseTitle = job.getTitle() == null ? "" : job.getTitle().replaceAll("（[^（）]{2,16}）$", "").trim();
+            String[] resolvedCat = jobCategoryService.resolveCategoryPairWithTitle(
+                    "", "", baseTitle, nvl(job.getRequirements()) + " " + nvl(job.getDescription()));
+
+            String displayTitle = baseTitle;
+            if (!containsChinese(displayTitle)) {
+                displayTitle = displayTitle + "（" + resolvedCat[1] + "）";
+            }
+            if (displayTitle.length() > 118) displayTitle = displayTitle.substring(0, 118);
+
+            job.setTitle(displayTitle);
+            job.setCategoryGroup(resolvedCat[0]);
+            job.setCategory(resolvedCat[1]);
+
+            jobSkillMapper.delete(new LambdaQueryWrapper<JobSkill>().eq(JobSkill::getJobId, job.getId()));
+            LinkedHashMap<String, SkillNormalizationService.NormalizedSkill> skillMap = new LinkedHashMap<>();
+            // Prioritize skills explicitly appearing in title first
+            for (var ns : skillNormalizationService.extractFromText(displayTitle)) {
+                skillMap.putIfAbsent(ns.getNormalizedName(), ns);
+            }
+            for (var ns : skillNormalizationService.extractFromText(nvl(job.getDescription()) + "\n" + nvl(job.getRequirements()))) {
+                if (isSkillCompatibleWithGroup(ns.getCategory(), resolvedCat[0], displayTitle)) {
+                    skillMap.putIfAbsent(ns.getNormalizedName(), ns);
+                }
+            }
+
+            int idx = 0;
+            List<JobSkill> savedSkills = new ArrayList<>();
+            for (var ns : skillMap.values()) {
+                if (idx >= 8) break;
+                JobSkill js = new JobSkill();
+                js.setJobId(job.getId());
+                js.setSkillId(ns.getSkillId());
+                js.setRawName(ns.getRawName());
+                js.setNormalizedName(ns.getNormalizedName());
+                js.setRequirementType(idx < 5 ? "REQUIRED" : "PREFERRED");
+                js.setWeight(ns.getWeight() == null ? BigDecimal.ONE : ns.getWeight());
+                jobSkillMapper.insert(js);
+                savedSkills.add(js);
+                idx++;
+            }
+
+            List<String> semTags = new ArrayList<>();
+            semTags.add(resolvedCat[0]);
+            semTags.add(resolvedCat[1]);
+            semTags.add(job.getSourcePlatform() + "实时");
+            savedSkills.stream().map(JobSkill::getNormalizedName).limit(3).forEach(semTags::add);
+            job.setSemanticTagsJson(JsonUtil.toJson(semTags));
+            job.setContentHash(""); // Force embedding refresh on modified tags/category
+            jobMapper.updateById(job);
+
+            if (!mockFailure) {
+                jobProfileService.ensureJobEmbedding(job, savedSkills);
+            }
+            cleaned++;
+        }
+        jobProfileService.evictAllMatchCaches();
+        return Map.of("cleanedCount", cleaned);
+    }
+
+    private boolean isSkillCompatibleWithGroup(String skillCat, String categoryGroup, String title) {
+        if (skillCat == null || categoryGroup == null) return true;
+        String tLower = title == null ? "" : title.toLowerCase(Locale.ROOT);
+        // Domain-specific specialized skill categories shouldn't leak into unrelated job groups via incidental body prose
+        return switch (skillCat) {
+            case "HR_ADMIN" -> categoryGroup.contains("人力") || categoryGroup.contains("行政") || tLower.contains("hr") || tLower.contains("人力") || tLower.contains("招聘");
+            case "HARDWARE" -> categoryGroup.contains("硬件") || categoryGroup.contains("制造") || tLower.contains("嵌入式") || tLower.contains("hardware") || tLower.contains("embedded");
+            case "MANUFACTURING" -> categoryGroup.contains("制造") || categoryGroup.contains("硬件") || categoryGroup.contains("供应链");
+            case "MEDICAL" -> categoryGroup.contains("医疗") || categoryGroup.contains("医药");
+            case "ACCOUNTING" -> categoryGroup.contains("财务") || categoryGroup.contains("金融") || tLower.contains("financial") || tLower.contains("finance") || tLower.contains("account");
+            default -> true;
+        };
     }
 
     private Long findOrCreateCompany(String name, String industry, String city) {

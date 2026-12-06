@@ -47,6 +47,20 @@
           >{{ kw }}</span>
         </div>
 
+        <div v-if="!auth.isLoggedIn" class="demo-entry-strip">
+          <span class="de-badge">快速演示体验</span>
+          <span class="de-desc">免注册一键切换三端角色体验完整 AI 流程：</span>
+          <el-button size="small" type="primary" plain @click="quickDemoLogin('student1', '/recommendations')">
+            高校求职者 (student1)
+          </el-button>
+          <el-button size="small" type="success" plain @click="quickDemoLogin('hr_gz', '/hr-applications')">
+            企业招聘 HR (hr_gz)
+          </el-button>
+          <el-button size="small" type="warning" plain @click="quickDemoLogin('admin', '/admin')">
+            平台管理员 (admin)
+          </el-button>
+        </div>
+
         <div class="filter-panel">
           <div class="filter-line">
             <span class="f-key">行业大类</span>
@@ -420,6 +434,12 @@ function applyHot(kw) {
   loadJobs(1)
 }
 
+async function quickDemoLogin(username, targetPath) {
+  await auth.login({ username, password: '123456' })
+  ElMessage.success(`已切换为演示账号：${username}`)
+  router.push(targetPath || '/')
+}
+
 function selectFilter(field, val) {
   filters[field] = val
   loadJobs(1)
@@ -498,6 +518,29 @@ onMounted(async () => {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 13px;
+}
+.demo-entry-strip {
+  margin-top: 10px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid #ccebeb;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.de-badge {
+  background: #00bebd;
+  color: #fff;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-weight: 600;
+  font-size: 12px;
+}
+.de-desc {
+  color: var(--text-secondary);
 }
 .hot-label {
   color: var(--text-muted);

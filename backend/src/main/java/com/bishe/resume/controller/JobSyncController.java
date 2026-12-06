@@ -54,6 +54,12 @@ public class JobSyncController {
                 r.getKeyword(), r.getCategoryGroup(), r.getSources(), r.getLimitPerSource()));
     }
 
+    @PostMapping("/reclean")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<Map<String, Object>> reclean() {
+        return ApiResponse.ok("已重新清洗联网同步岗位的行业分类、技能画像与向量", jobSyncService.recleanSyncedJobs());
+    }
+
     @GetMapping("/logs")
     public ApiResponse<Map<String, Object>> logs() {
         return ApiResponse.ok(jobSyncService.getSyncOverviewAndLogs());

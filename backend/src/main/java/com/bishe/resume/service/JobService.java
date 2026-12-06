@@ -53,11 +53,24 @@ public class JobService {
         qw.eq(Job::getStatus, "PUBLISHED");
         if (keyword != null && !keyword.isBlank()) {
             String kw = keyword.trim();
-            qw.and(w -> w.like(Job::getTitle, kw)
-                    .or().like(Job::getDescription, kw)
-                    .or().like(Job::getRequirements, kw)
-                    .or().like(Job::getCategoryGroup, kw)
-                    .or().like(Job::getCategory, kw));
+            if (kw.matches("^[A-Za-z0-9+#._\\-]+$")) {
+                // Strict word-boundary match for ASCII tech keywords (prevents "Java" matching "JavaScript")
+                String escaped = kw.toLowerCase(Locale.ROOT).replaceAll("([.+#?*^$()\\[\\]{}|\\\\])", "\\\\$1");
+                String regex = "(^|[^a-z0-9])" + escaped + "([^a-z0-9]|$)";
+                String kwLower = kw.toLowerCase(Locale.ROOT);
+                qw.and(w -> w.apply("LOWER(title) REGEXP {0}", regex)
+                        .or().apply("LOWER(category) REGEXP {0}", regex)
+                        .or().apply("LOWER(requirements) REGEXP {0}", regex)
+                        .or().apply("LOWER(description) REGEXP {0}", regex)
+                        .or().apply("EXISTS (SELECT 1 FROM job_skill js WHERE js.job_id = job.id AND LOWER(js.normalized_name) = {0})", kwLower));
+            } else {
+                String kwLower = kw.toLowerCase(Locale.ROOT);
+                qw.and(w -> w.like(Job::getTitle, kw)
+                        .or().like(Job::getCategoryGroup, kw)
+                        .or().like(Job::getCategory, kw)
+                        .or().like(Job::getRequirements, kw)
+                        .or().apply("EXISTS (SELECT 1 FROM job_skill js WHERE js.job_id = job.id AND LOWER(js.normalized_name) = {0})", kwLower));
+            }
         }
         if (city != null && !city.isBlank() && !"全部".equals(city)) {
             qw.eq(Job::getCity, city.trim());
@@ -313,8 +326,19 @@ public class JobService {
             vo.setJob(j);
             vo.setCompany(companyMap.get(j.getCompanyId()));
             SysUser hr = hrMap.get(j.getHrUserId());
-            vo.setHrName(hr == null ? "招聘负责人" : hr.getRealName());
-            vo.setHrTitle(hr == null || hr.getHrTitle() == null || hr.getHrTitle().isBlank() ? "HR" : hr.getHrTitle());
+            if (j.getSourcePlatform() != null && !"LOCAL".equalsIgnoreCase(j.getSourcePlatform())) {
+                String sp = j.getSourcePlatform().toUpperCase(Locale.ROOT);
+                vo.setHrName(switch (sp) {
+                    case "V2EX" -> "V2EX 酷工作";
+                    case "REMOTIVE" -> "Remotive 认证雇主";
+                    case "JOBICY" -> "Jobicy 全球远程";
+                    default -> sp + " 公开源";
+                });
+                vo.setHrTitle("联网实时同步");
+            } else {
+                vo.setHrName(hr == null ? "招聘负责人" : hr.getRealName());
+                vo.setHrTitle(hr == null || hr.getHrTitle() == null || hr.getHrTitle().isBlank() ? "HR" : hr.getHrTitle());
+            }
             vo.setWelfareTags(JsonUtil.parseStringList(j.getWelfareTagsJson()));
             vo.setSemanticTags(JsonUtil.parseStringList(j.getSemanticTagsJson()));
             List<JobSkill> js = skillMap.getOrDefault(j.getId(), Collections.emptyList());
