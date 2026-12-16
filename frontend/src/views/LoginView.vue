@@ -1,16 +1,16 @@
 <template>
   <div class="login-page">
     <div class="login-shell">
-      <!-- 左侧 BOSS直聘风青绿品牌视觉面板 -->
+      <!-- 左侧品牌视觉面板 -->
       <div class="brand-panel">
         <div class="brand-top">
           <div class="logo-row">
             <span class="logo-pill">智聘 AI</span>
-            <span>高校智能招聘匹配平台</span>
+            <span>高校与全行业智能招聘匹配平台</span>
           </div>
           <h1>让每一份简历<br />精准对接理想岗位</h1>
           <p class="subtitle">
-            融合 Spring Boot 3、Spring AI（DeepSeek）与本地 BGE-M3 向量引擎，打造可解释的智能简历解析与双边人岗推荐系统。
+            融合 Spring Boot 3、Spring AI（DeepSeek）与本地 BGE-M3 语义向量引擎，打造可解释的智能简历解析与双边人岗推荐平台。
           </p>
         </div>
 
@@ -18,22 +18,22 @@
           <div class="feature-item">
             <div class="f-dot">01</div>
             <div>
-              <div class="f-title">多格式异步简历解析 &amp; 隐私脱敏</div>
-              <div class="f-desc">PDFBox / POI / Tesseract OCR，手机号邮箱本地脱敏后再调大模型</div>
+              <div class="f-title">多格式异步简历解析 &amp; 本地隐私脱敏</div>
+              <div class="f-desc">PDF / DOCX / OCR 自动抽取，手机号、邮箱、微信本地脱敏后再调用大模型</div>
             </div>
           </div>
           <div class="feature-item">
             <div class="f-dot">02</div>
             <div>
-              <div class="f-title">标准技能归一化 &amp; 多维人才画像</div>
-              <div class="f-desc">116+ 标准技能与 290+ 同义词自动归一，ECharts 可视化呈现</div>
+              <div class="f-title">全行业技能归一化 &amp; 多维人才画像</div>
+              <div class="f-desc">240+ 全行业标准技能词典与同义词自动归一，ECharts 可视化呈现</div>
             </div>
           </div>
           <div class="feature-item">
             <div class="f-dot">03</div>
             <div>
-              <div class="f-title">可解释六维推荐 &amp; STAR 简历建议</div>
-              <div class="f-desc">语义向量 + 规则评分，拒绝黑盒分数与模型幻觉</div>
+              <div class="f-title">可解释六维推荐 &amp; STAR 简历优化</div>
+              <div class="f-desc">语义向量 + 软硬约束融合评分，拒绝黑盒分数与模型幻觉</div>
             </div>
           </div>
         </div>
@@ -41,16 +41,28 @@
 
       <!-- 右侧 登录/注册表单 -->
       <div class="form-panel">
-        <div class="tab-switch">
-          <button :class="{ active: mode === 'login' }" @click="mode = 'login'">密码登录</button>
-          <button :class="{ active: mode === 'register' }" @click="mode = 'register'">快速注册</button>
+        <div class="mobile-brand-bar">
+          <span class="logo-pill">智聘 AI</span>
+          <span>全行业智能招聘匹配平台</span>
         </div>
 
-        <el-form v-if="mode === 'login'" :model="loginForm" label-position="top" @submit.prevent="doLogin">
-          <el-form-item label="账号">
+        <div class="tab-switch" role="tablist">
+          <button type="button" :class="{ active: mode === 'login' }" @click="mode = 'login'">密码登录</button>
+          <button type="button" :class="{ active: mode === 'register' }" @click="mode = 'register'">快速注册</button>
+        </div>
+
+        <el-form
+          v-if="mode === 'login'"
+          ref="loginFormRef"
+          :model="loginForm"
+          :rules="loginRules"
+          label-position="top"
+          @submit.prevent="doLogin"
+        >
+          <el-form-item label="账号" prop="username">
             <el-input v-model="loginForm.username" placeholder="请输入用户名" size="large" prefix-icon="User" />
           </el-form-item>
-          <el-form-item label="密码">
+          <el-form-item label="密码" prop="password">
             <el-input
               v-model="loginForm.password"
               type="password"
@@ -66,7 +78,7 @@
           </el-button>
 
           <div class="demo-box">
-            <div class="demo-title">答辩演示快捷账号（默认密码 123456）</div>
+            <div class="demo-title">快捷体验账号（默认密码 123456）</div>
             <div class="demo-btns">
               <el-button size="small" plain @click="fillDemo('student1')">学生端 (student1)</el-button>
               <el-button size="small" plain @click="fillDemo('hr_gz')">企业HR (hr_gz)</el-button>
@@ -75,41 +87,63 @@
           </div>
         </el-form>
 
-        <el-form v-else :model="regForm" label-position="top">
-          <el-form-item label="身份类型">
+        <el-form
+          v-else
+          ref="regFormRef"
+          :model="regForm"
+          :rules="regRules"
+          label-position="top"
+          @submit.prevent="doRegister"
+        >
+          <el-form-item label="身份类型" prop="role">
             <el-radio-group v-model="regForm.role">
               <el-radio-button value="STUDENT">高校求职者</el-radio-button>
               <el-radio-button value="HR">企业招聘 HR</el-radio-button>
             </el-radio-group>
           </el-form-item>
           <el-row :gutter="12">
-            <el-col :span="12">
-              <el-form-item label="用户名">
-                <el-input v-model="regForm.username" placeholder="3-32位字母/数字" />
+            <el-col :xs="24" :sm="12">
+              <el-form-item label="用户名" prop="username">
+                <el-input v-model="regForm.username" placeholder="3-32位字母/数字/下划线" />
               </el-form-item>
             </el-col>
-            <el-col :span="12">
-              <el-form-item label="姓名">
+            <el-col :xs="24" :sm="12">
+              <el-form-item label="姓名" prop="realName">
                 <el-input v-model="regForm.realName" placeholder="真实姓名" />
               </el-form-item>
             </el-col>
           </el-row>
-          <el-form-item label="密码">
-            <el-input v-model="regForm.password" type="password" show-password placeholder="至少6位密码" />
-          </el-form-item>
+          <el-row :gutter="12">
+            <el-col :xs="24" :sm="12">
+              <el-form-item label="密码" prop="password">
+                <el-input v-model="regForm.password" type="password" show-password placeholder="至少6位密码" />
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :sm="12">
+              <el-form-item label="确认密码" prop="confirmPassword">
+                <el-input
+                  v-model="regForm.confirmPassword"
+                  type="password"
+                  show-password
+                  placeholder="再次输入密码"
+                  @keyup.enter="doRegister"
+                />
+              </el-form-item>
+            </el-col>
+          </el-row>
           <template v-if="regForm.role === 'HR'">
-            <el-form-item label="企业名称">
+            <el-form-item label="企业名称" prop="companyName">
               <el-input v-model="regForm.companyName" placeholder="例如：广州星云数科有限公司" />
             </el-form-item>
             <el-row :gutter="12">
-              <el-col :span="12">
+              <el-col :xs="24" :sm="12">
                 <el-form-item label="所在城市">
                   <el-input v-model="regForm.companyCity" placeholder="广州" />
                 </el-form-item>
               </el-col>
-              <el-col :span="12">
+              <el-col :xs="24" :sm="12">
                 <el-form-item label="您的职位">
-                  <el-input v-model="regForm.hrTitle" placeholder="技术招聘经理" />
+                  <el-input v-model="regForm.hrTitle" placeholder="技术招聘经理" @keyup.enter="doRegister" />
                 </el-form-item>
               </el-col>
             </el-row>
@@ -139,33 +173,83 @@ const auth = useAuthStore()
 
 const mode = ref('login')
 const loading = ref(false)
+const loginFormRef = ref(null)
+const regFormRef = ref(null)
+
 const loginForm = reactive({ username: 'student1', password: '123456' })
 const regForm = reactive({
   role: 'STUDENT',
   username: '',
   realName: '',
   password: '',
+  confirmPassword: '',
   companyName: '',
   companyCity: '广州',
   hrTitle: '招聘负责人'
 })
+
+const loginRules = {
+  username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
+  password: [{ required: true, message: '请输入密码', trigger: 'blur' }]
+}
+
+const regRules = {
+  username: [
+    { required: true, message: '请输入用户名', trigger: 'blur' },
+    { min: 3, max: 32, message: '用户名长度需为 3-32 个字符', trigger: 'blur' }
+  ],
+  realName: [{ required: true, message: '请输入真实姓名', trigger: 'blur' }],
+  password: [
+    { required: true, message: '请输入密码', trigger: 'blur' },
+    { min: 6, max: 64, message: '密码至少 6 位', trigger: 'blur' }
+  ],
+  confirmPassword: [
+    { required: true, message: '请再次输入密码', trigger: 'blur' },
+    {
+      validator: (_rule, value, cb) => {
+        if (value !== regForm.password) cb(new Error('两次输入的密码不一致'))
+        else cb()
+      },
+      trigger: 'blur'
+    }
+  ],
+  companyName: [
+    {
+      validator: (_rule, value, cb) => {
+        if (regForm.role === 'HR' && (!value || !value.trim())) cb(new Error('请填写企业名称'))
+        else cb()
+      },
+      trigger: 'blur'
+    }
+  ]
+}
 
 function fillDemo(username) {
   loginForm.username = username
   loginForm.password = '123456'
 }
 
-async function doLogin() {
-  if (!loginForm.username || !loginForm.password) {
-    return ElMessage.warning('请输入账号和密码')
+function getSafeRedirect() {
+  const raw = route.query.redirect
+  if (typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/login')) {
+    return raw
   }
+  return ''
+}
+
+async function doLogin() {
+  const valid = await loginFormRef.value?.validate().catch(() => false)
+  if (!valid) return
   loading.value = true
   try {
-    const user = await auth.login(loginForm)
+    const user = await auth.login({
+      username: loginForm.username.trim(),
+      password: loginForm.password
+    })
     ElMessage.success(`欢迎回来，${user.realName}`)
-    const redirect = route.query.redirect
-    if (redirect) {
-      router.push(String(redirect))
+    const safeRedirect = getSafeRedirect()
+    if (safeRedirect) {
+      router.push(safeRedirect)
     } else if (user.role === 'ADMIN') {
       router.push('/admin')
     } else if (user.role === 'HR') {
@@ -179,12 +263,12 @@ async function doLogin() {
 }
 
 async function doRegister() {
-  if (!regForm.username || !regForm.password || !regForm.realName) {
-    return ElMessage.warning('请完整填写必填项')
-  }
+  const valid = await regFormRef.value?.validate().catch(() => false)
+  if (!valid) return
   loading.value = true
   try {
-    const user = await auth.register(regForm)
+    const { confirmPassword, ...payload } = regForm
+    const user = await auth.register(payload)
     ElMessage.success('注册成功')
     router.push(user.role === 'HR' ? '/hr-jobs' : '/resume-parse')
   } finally {
@@ -275,7 +359,7 @@ async function doRegister() {
 }
 .f-desc {
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.7);
+  color: rgba(255, 255, 255, 0.75);
   margin-top: 2px;
 }
 .form-panel {
@@ -283,6 +367,15 @@ async function doRegister() {
   display: flex;
   flex-direction: column;
   justify-content: center;
+}
+.mobile-brand-bar {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
 }
 .tab-switch {
   display: flex;
@@ -340,11 +433,20 @@ async function doRegister() {
   text-align: center;
 }
 @media (max-width: 820px) {
+  .login-page {
+    padding: 14px;
+  }
   .login-shell {
     grid-template-columns: 1fr;
   }
   .brand-panel {
     display: none;
+  }
+  .form-panel {
+    padding: 28px 20px;
+  }
+  .mobile-brand-bar {
+    display: flex;
   }
 }
 </style>

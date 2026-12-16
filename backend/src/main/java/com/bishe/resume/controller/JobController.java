@@ -85,4 +85,10 @@ public class JobController {
         boolean active = jobService.toggleBehavior(user.getUserId(), id, action);
         return ApiResponse.ok(Map.of("action", action, "active", active));
     }
+
+    @GetMapping("/disliked")
+    @PreAuthorize("hasRole('STUDENT')")
+    public ApiResponse<List<JobDetailVO>> disliked(@AuthenticationPrincipal CurrentUser user) {
+        return ApiResponse.ok(jobService.listDislikedJobs(user));
+    }
 }

@@ -3,6 +3,7 @@ package com.bishe.resume.entity;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.time.LocalDateTime;
@@ -40,6 +41,7 @@ public class Job {
     private LocalDateTime syncedAt;
     private String rejectReason;
     private String contentHash;
+    @JsonIgnore
     private String embeddingJson;
     private String embeddingModel;
     private Integer viewCount;

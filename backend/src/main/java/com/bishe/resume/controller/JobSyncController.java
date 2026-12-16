@@ -61,6 +61,7 @@ public class JobSyncController {
     }
 
     @GetMapping("/logs")
+    @PreAuthorize("hasAnyRole('ADMIN','HR')")
     public ApiResponse<Map<String, Object>> logs() {
         return ApiResponse.ok(jobSyncService.getSyncOverviewAndLogs());
     }

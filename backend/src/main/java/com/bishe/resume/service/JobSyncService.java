@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -56,6 +57,10 @@ public class JobSyncService {
     private final SkillNormalizationService skillNormalizationService;
     private final JobProfileService jobProfileService;
     private final AdminService adminService;
+    private final StringRedisTemplate redisTemplate;
+
+    private static final String SYNC_COOLDOWN_PREFIX = "sync:cooldown:user:";
+    private static final Duration SYNC_COOLDOWN_TTL = Duration.ofSeconds(60);
 
     @Data
     private static class RawExternalJob {
@@ -90,9 +95,18 @@ public class JobSyncService {
         if (cfg != null && !"true".equalsIgnoreCase(cfg.getConfigValue())) {
             return;
         }
-        log.info("Running scheduled full-industry open job sync...");
+        String srcCfg = adminService.getConfigValue("sync.sources", "V2EX,REMOTIVE,JOBICY");
+        List<String> sources = Arrays.stream(srcCfg.split("[,，\\s]+"))
+                .map(s -> s.trim().toUpperCase(Locale.ROOT))
+                .filter(s -> List.of("V2EX", "REMOTIVE", "JOBICY").contains(s))
+                .distinct()
+                .toList();
+        if (sources.isEmpty()) {
+            sources = List.of("V2EX", "REMOTIVE", "JOBICY");
+        }
+        log.info("Running scheduled full-industry open job sync (sources={})...", sources);
         try {
-            syncInternal("SCHEDULED", "", "", List.of("V2EX", "REMOTIVE", "JOBICY"), 4);
+            syncInternal("SCHEDULED", "", "", sources, 4);
         } catch (Exception e) {
             log.warn("Scheduled job sync finished with warning: {}", e.getMessage());
         }
@@ -119,6 +133,19 @@ public class JobSyncService {
         }
         if (!"ADMIN".equals(user.getRole()) && !Objects.equals(resume.getUserId(), user.getUserId())) {
             throw new BusinessException(403, "无权操作他人简历");
+        }
+
+        // Per-user 60s cooldown prevents repeated outbound API hammering by students
+        if (!"ADMIN".equals(user.getRole())) {
+            String cdKey = SYNC_COOLDOWN_PREFIX + user.getUserId();
+            try {
+                Boolean acquired = redisTemplate.opsForValue().setIfAbsent(cdKey, "1", SYNC_COOLDOWN_TTL);
+                if (Boolean.FALSE.equals(acquired)) {
+                    throw new BusinessException(429, "联网岗位发现冷却中，请 60 秒后再试");
+                }
+            } catch (BusinessException be) {
+                throw be;
+            } catch (Exception ignored) {}
         }
 
         List<ResumeSkill> skills = resumeSkillMapper.selectList(
@@ -791,17 +818,19 @@ public class JobSyncService {
 
     private int[] parseInternationalSalary(String sal) {
         if (sal == null || sal.isBlank()) return new int[]{15, 28};
-        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[kK]?\\s*[-~–—to]+\\s*\\$?(\\d+(?:\\.\\d+)?)\\s*[kK]?").matcher(sal);
+        String normalized = sal.replace(",", "");
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[kK]?\\s*(?:[-~–—]|\\bto\\b)+\\s*\\$?(\\d+(?:\\.\\d+)?)\\s*[kK]?", Pattern.CASE_INSENSITIVE).matcher(normalized);
         if (m.find()) {
             double a = Double.parseDouble(m.group(1));
             double b = Double.parseDouble(m.group(2));
-            boolean isMonthly = sal.toLowerCase(Locale.ROOT).contains("month");
+            if (a >= 1000) a /= 1000.0;
+            if (b >= 1000) b /= 1000.0;
+            boolean isMonthly = normalized.toLowerCase(Locale.ROOT).contains("month");
             if (isMonthly) {
                 int lo = Math.max(8, Math.min(60, (int) Math.round(a * 7.0)));
                 int hi = Math.max(lo + 4, Math.min(80, (int) Math.round(b * 7.0)));
                 return new int[]{lo, hi};
             }
-            if (a > 1000) { a /= 1000.0; b /= 1000.0; }
             int lo = Math.max(10, Math.min(60, (int) Math.round(a * 7.0 / 12.0)));
             int hi = Math.max(lo + 4, Math.min(80, (int) Math.round(b * 7.0 / 12.0)));
             return new int[]{lo, hi};

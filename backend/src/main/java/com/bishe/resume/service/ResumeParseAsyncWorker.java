@@ -60,10 +60,13 @@ public class ResumeParseAsyncWorker {
             warnings.addAll(aiRes.getWarnings());
             ParsedResumeDraft draft = aiRes.getDraft();
 
-            // Stage 4: Restore locally extracted sensitive fields (phone/email) into draft
+            // Stage 4: Restore locally extracted sensitive fields (phone/email/wechat/qq) into draft
             if (draft != null) {
                 draft.setPhone(resumeDesensitizer.restoreValue(draft.getPhone(), des.getPlaceholderMap(), des.getPrimaryPhone()));
                 draft.setEmail(resumeDesensitizer.restoreValue(draft.getEmail(), des.getPlaceholderMap(), des.getPrimaryEmail()));
+                if (draft.getSelfSummary() != null && !draft.getSelfSummary().isBlank()) {
+                    draft.setSelfSummary(resumeDesensitizer.restoreText(draft.getSelfSummary(), des.getPlaceholderMap()));
+                }
                 if (draft.getTitle() == null || draft.getTitle().isBlank()) {
                     String baseName = task.getOriginalFilename().replaceFirst("\\.[^.]+$", "");
                     draft.setTitle(baseName);

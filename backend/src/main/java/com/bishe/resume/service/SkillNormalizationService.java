@@ -16,18 +16,29 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class SkillNormalizationService {
+    private static final Pattern ASCII_KEY_PATTERN = Pattern.compile("^[a-z0-9.+#/-]+$");
+    private static final Pattern GO_EXPLICIT_PATTERN = Pattern.compile(
+            "(?<![A-Za-z0-9])(Golang|golang|Go\\s*语言|Go\\s*后端|Go\\s*全栈|Go\\s*开发|GO)(?![A-Za-z0-9])|(?<![A-Za-z0-9_])Go(?![a-z0-9_])");
+    private static final Pattern GO_ENGLISH_PHRASE_PATTERN = Pattern.compile(
+            "\\bGo\\s+(to|live|beyond|ahead|through|with|into|global|market|further)\\b");
+    private static final Set<String> SHORT_ASCII_ALLOWLIST = Set.of("js", "ts", "vue", "c#", "c++");
+
     private final SkillDictMapper skillDictMapper;
     private final SkillAliasMapper skillAliasMapper;
 
-    private final Map<String, SkillDict> aliasToSkill = new ConcurrentHashMap<>();
-    private final Map<Long, SkillDict> idToSkill = new ConcurrentHashMap<>();
+    private record DictSnapshot(
+            Map<Long, SkillDict> idToSkill,
+            Map<String, SkillDict> aliasToSkill,
+            Map<String, Pattern> asciiPatterns
+    ) {}
+
+    private volatile DictSnapshot snapshot = new DictSnapshot(Map.of(), Map.of(), Map.of());
 
     @Data
     public static class NormalizedSkill {
@@ -58,15 +69,27 @@ public class SkillNormalizationService {
                 byKey.put(cleanKey(a.getAliasName()), d);
             }
         }
-        idToSkill.clear();
-        idToSkill.putAll(byId);
-        aliasToSkill.clear();
-        aliasToSkill.putAll(byKey);
-        log.info("Loaded {} standard skills and {} lookup keys into skill normalization cache",
-                dicts.size(), aliasToSkill.size());
+        Map<String, Pattern> compiledAscii = new HashMap<>();
+        for (String key : byKey.keySet()) {
+            if (key.length() >= 2 && ASCII_KEY_PATTERN.matcher(key).matches()) {
+                compiledAscii.put(key, Pattern.compile("(?<![a-z0-9])" + Pattern.quote(key) + "(?![a-z0-9])"));
+            }
+        }
+        // Atomic immutable reference swap eliminates race window and avoids regex compilation on hot path
+        this.snapshot = new DictSnapshot(
+                Collections.unmodifiableMap(byId),
+                Collections.unmodifiableMap(byKey),
+                Collections.unmodifiableMap(compiledAscii)
+        );
+        log.info("Loaded {} standard skills, {} lookup keys, and {} precompiled ASCII patterns into skill cache",
+                dicts.size(), byKey.size(), compiledAscii.size());
     }
 
     public NormalizedSkill normalize(String raw) {
+        DictSnapshot snap = this.snapshot;
+        Map<String, SkillDict> aliasMap = snap.aliasToSkill();
+        Map<String, Pattern> patterns = snap.asciiPatterns();
+
         NormalizedSkill res = new NormalizedSkill();
         String trimmed = raw == null ? "" : raw.trim();
         res.setRawName(trimmed);
@@ -76,22 +99,20 @@ public class SkillNormalizationService {
             res.setWeight(BigDecimal.ONE);
             return res;
         }
-        SkillDict matched = aliasToSkill.get(trimmed.toLowerCase(Locale.ROOT));
+        SkillDict matched = aliasMap.get(trimmed.toLowerCase(Locale.ROOT));
         if (matched == null) {
-            matched = aliasToSkill.get(cleanKey(trimmed));
+            matched = aliasMap.get(cleanKey(trimmed));
         }
         // Fallback: longest standard skill/alias contained in verbose phrases (e.g. "薪酬绩效体系" -> "薪酬绩效", "OKR/KPI考核" -> "OKR/KPI")
         if (matched == null && trimmed.length() >= 3) {
             String lower = trimmed.toLowerCase(Locale.ROOT);
             int bestLen = 0;
-            for (Map.Entry<String, SkillDict> e : aliasToSkill.entrySet()) {
+            for (Map.Entry<String, SkillDict> e : aliasMap.entrySet()) {
                 String k = e.getKey();
                 if (k.length() < 2) continue;
-                boolean isAscii = k.matches("^[a-z0-9.+#/-]+$");
-                if (isAscii && k.length() < 3) continue;
-                boolean hit = isAscii
-                        ? Pattern.compile("(?<![a-z0-9])" + Pattern.quote(k) + "(?![a-z0-9])").matcher(lower).find()
-                        : lower.contains(k);
+                Pattern asciiP = patterns.get(k);
+                if (asciiP != null && k.length() < 3) continue;
+                boolean hit = asciiP != null ? asciiP.matcher(lower).find() : lower.contains(k);
                 if (hit && k.length() > bestLen) {
                     bestLen = k.length();
                     matched = e.getValue();
@@ -123,15 +144,18 @@ public class SkillNormalizationService {
      */
     public List<NormalizedSkill> extractFromText(String text) {
         if (text == null || text.isBlank()) return Collections.emptyList();
+        DictSnapshot snap = this.snapshot;
+        Map<String, SkillDict> aliasMap = snap.aliasToSkill();
+        Map<String, Pattern> patterns = snap.asciiPatterns();
+
         String lower = text.toLowerCase(Locale.ROOT);
         Map<String, NormalizedSkill> found = new LinkedHashMap<>();
 
         // Special case for Go language: require explicit Golang / Go语言 / capitalized Go token (not lowercase English verb "go to")
-        SkillDict goDict = aliasToSkill.get("golang") != null ? aliasToSkill.get("golang") : aliasToSkill.get("go");
-        if (goDict != null && Pattern.compile("(?<![A-Za-z0-9])(Golang|golang|Go\\s*语言|Go\\s*后端|Go\\s*全栈|Go\\s*开发|GO)(?![A-Za-z0-9])|(?<![A-Za-z0-9_])Go(?![a-z0-9_])").matcher(text).find()) {
+        SkillDict goDict = aliasMap.get("golang") != null ? aliasMap.get("golang") : aliasMap.get("go");
+        if (goDict != null && GO_EXPLICIT_PATTERN.matcher(text).find()) {
             // Exclude common English Title-Case phrases like "Go to", "Go live", "Go beyond", "Go market"
-            if (!Pattern.compile("\\bGo\\s+(to|live|beyond|ahead|through|with|into|global|market|further)\\b").matcher(text).find()
-                    || text.toLowerCase(Locale.ROOT).contains("golang")) {
+            if (!GO_ENGLISH_PHRASE_PATTERN.matcher(text).find() || lower.contains("golang")) {
                 NormalizedSkill ns = new NormalizedSkill();
                 ns.setSkillId(goDict.getId());
                 ns.setRawName(goDict.getCanonicalName());
@@ -142,14 +166,14 @@ public class SkillNormalizationService {
             }
         }
 
-        for (Map.Entry<String, SkillDict> entry : aliasToSkill.entrySet()) {
+        for (Map.Entry<String, SkillDict> entry : aliasMap.entrySet()) {
             String key = entry.getKey();
             if (key.length() < 2 || FREE_TEXT_AMBIGUOUS_KEYS.contains(key)) continue;
+            Pattern asciiP = patterns.get(key);
             boolean hit;
-            if (key.matches("^[a-z0-9.+#/-]+$")) {
-                if (key.length() < 3 && !Set.of("js", "ts", "vue", "c#", "c++").contains(key)) continue;
-                Pattern p = Pattern.compile("(?<![a-z0-9])" + Pattern.quote(key) + "(?![a-z0-9])");
-                hit = p.matcher(lower).find();
+            if (asciiP != null) {
+                if (key.length() < 3 && !SHORT_ASCII_ALLOWLIST.contains(key)) continue;
+                hit = asciiP.matcher(lower).find();
             } else {
                 hit = lower.contains(key);
             }

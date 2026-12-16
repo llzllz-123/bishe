@@ -1,20 +1,24 @@
 package com.bishe.resume.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.bishe.resume.common.JsonUtil;
 import com.bishe.resume.dto.MatchItemVO;
 import com.bishe.resume.entity.Job;
 import com.bishe.resume.entity.JobSkill;
 import com.bishe.resume.entity.Resume;
-import com.bishe.resume.entity.ResumeSkill;
 import com.bishe.resume.mapper.JobMapper;
 import com.bishe.resume.mapper.JobSkillMapper;
 import com.bishe.resume.mapper.ResumeMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
 
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -46,7 +50,38 @@ public class EvaluationService {
      * 1 = Marginally related (adjacent domain or major hard-constraint shortfall)
      * 0 = Irrelevant
      */
-    private static Map<Long, Map<Long, Integer>> buildGroundTruth() {
+    private Map<Long, Map<Long, Integer>> loadGroundTruth() {
+        try {
+            ClassPathResource res = new ClassPathResource("eval/ground_truth.json");
+            if (res.exists()) {
+                try (InputStream is = res.getInputStream()) {
+                    String json = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                    JsonNode root = JsonUtil.mapper().readTree(json).path("judgments");
+                    if (root.isObject() && root.size() > 0) {
+                        Map<Long, Map<Long, Integer>> loaded = new LinkedHashMap<>();
+                        Iterator<Map.Entry<String, JsonNode>> it = root.fields();
+                        while (it.hasNext()) {
+                            var entry = it.next();
+                            Long rid = Long.parseLong(entry.getKey());
+                            Map<Long, Integer> rels = new LinkedHashMap<>();
+                            Iterator<Map.Entry<String, JsonNode>> jit = entry.getValue().fields();
+                            while (jit.hasNext()) {
+                                var je = jit.next();
+                                rels.put(Long.parseLong(je.getKey()), je.getValue().asInt());
+                            }
+                            loaded.put(rid, rels);
+                        }
+                        return loaded;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Failed to load external eval/ground_truth.json, using built-in default: {}", e.getMessage());
+        }
+        return buildDefaultGroundTruth();
+    }
+
+    private static Map<Long, Map<Long, Integer>> buildDefaultGroundTruth() {
         Map<Long, Map<Long, Integer>> gt = new LinkedHashMap<>();
         // Resume 1: 李同学 (Java后端/AI应用, 本科, 广州, 0.5年, 10-16K)
         // Note: Job 21 (1-3年社招) and Job 8 (3年+高级) violate hard experience threshold -> rel=1
@@ -95,7 +130,7 @@ public class EvaluationService {
 
     public Map<String, Object> runControlledExperiment() {
         long totalStart = System.currentTimeMillis();
-        Map<Long, Map<Long, Integer>> groundTruth = buildGroundTruth();
+        Map<Long, Map<Long, Integer>> groundTruth = loadGroundTruth();
         List<Long> benchmarkResumeIds = new ArrayList<>(groundTruth.keySet());
 
         // Evaluate over all published LOCAL full-industry benchmark jobs (ensures reproducible catalog)

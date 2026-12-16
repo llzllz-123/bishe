@@ -14,6 +14,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.multipart.MultipartFile;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.*;
@@ -23,12 +27,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 @Component
 public class DocumentTextExtractor {
+
+    private static final int MAX_IMAGE_DIMENSION = 8000;
+    private static final long MAX_IMAGE_PIXELS = 40_000_000L;
+    private static final long OCR_TIMEOUT_SECONDS = 30L;
 
     @Value("${app.ocr.tesseract-cmd:C:/Program Files/Tesseract-OCR/tesseract.exe}")
     private String tesseractCmd;
@@ -83,17 +94,21 @@ public class DocumentTextExtractor {
             }
             throw new BusinessException(400, "文件扩展名为 DOCX 但文件头校验不通过");
         }
-        if (List.of("png", "jpg", "jpeg", "bmp", "webp").contains(ext)) {
-            boolean isPng = (header[0] & 0xFF) == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G';
+        if ("webp".equals(ext)) {
+            throw new BusinessException(400, "暂不支持 WebP 格式，请转为 PNG、JPG、PDF 或 DOCX 后上传");
+        }
+        if (List.of("png", "jpg", "jpeg", "bmp").contains(ext)) {
+            boolean isPng = read >= 8
+                    && (header[0] & 0xFF) == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G'
+                    && header[4] == 0x0D && header[5] == 0x0A && header[6] == 0x1A && header[7] == 0x0A;
             boolean isJpg = (header[0] & 0xFF) == 0xFF && (header[1] & 0xFF) == 0xD8 && (header[2] & 0xFF) == 0xFF;
             boolean isBmp = header[0] == 'B' && header[1] == 'M';
-            boolean isWebp = header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F';
-            if (isPng || isJpg || isBmp || isWebp) {
+            if (isPng || isJpg || isBmp) {
                 return "IMAGE";
             }
-            throw new BusinessException(400, "图片文件头校验不通过，请上传真实 PNG/JPG/BMP/WebP 图片");
+            throw new BusinessException(400, "图片文件头校验不通过，请上传真实 PNG/JPG/BMP 图片");
         }
-        throw new BusinessException(400, "仅支持 PDF、DOCX、PNG、JPG、JPEG、BMP、WebP 格式简历");
+        throw new BusinessException(400, "仅支持 PDF、DOCX、PNG、JPG、JPEG、BMP 格式简历");
     }
 
     public ExtractResult extract(File file, String fileType) throws Exception {
@@ -158,26 +173,28 @@ public class DocumentTextExtractor {
         StringBuilder sb = new StringBuilder();
         try (FileInputStream fis = new FileInputStream(file);
              XWPFDocument doc = new XWPFDocument(fis)) {
-            for (IBodyElement elem : doc.getBodyElements()) {
-                if (elem instanceof XWPFParagraph p) {
-                    String t = p.getText();
-                    if (t != null && !t.isBlank()) {
-                        sb.append(t.trim()).append("\n");
-                    }
-                } else if (elem instanceof XWPFTable table) {
-                    for (XWPFTableRow row : table.getRows()) {
-                        List<String> cells = new ArrayList<>();
-                        for (XWPFTableCell cell : row.getTableCells()) {
-                            String ct = cell.getText();
-                            if (ct != null && !ct.isBlank()) {
-                                cells.add(ct.trim().replaceAll("\\s+", " "));
-                            }
-                        }
-                        if (!cells.isEmpty()) {
-                            sb.append(String.join(" | ", cells)).append("\n");
-                        }
+            // 1. Headers
+            for (XWPFHeader header : doc.getHeaderList()) {
+                extractBodyElements(header.getBodyElements(), sb);
+            }
+            // 2. Main body (paragraphs + recursive nested tables)
+            extractBodyElements(doc.getBodyElements(), sb);
+            // 3. Floating XML text boxes (w:txbxContent) commonly used in Word resume templates
+            StringBuilder txbx = new StringBuilder();
+            collectTextBoxContent(doc.getDocument().getDomNode(), txbx);
+            String txbxStr = cleanText(txbx.toString());
+            if (!txbxStr.isBlank()) {
+                String current = sb.toString();
+                for (String line : txbxStr.split("\\n")) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty() && !current.contains(trimmed)) {
+                        sb.append(trimmed).append("\n");
                     }
                 }
+            }
+            // 4. Footers
+            for (XWPFFooter footer : doc.getFooterList()) {
+                extractBodyElements(footer.getBodyElements(), sb);
             }
         }
         String text = cleanText(sb.toString());
@@ -189,8 +206,127 @@ public class DocumentTextExtractor {
         return result;
     }
 
+    private void extractBodyElements(List<IBodyElement> elements, StringBuilder sb) {
+        if (elements == null) return;
+        for (IBodyElement elem : elements) {
+            if (elem instanceof XWPFParagraph p) {
+                String t = p.getText();
+                if (t != null && !t.isBlank()) {
+                    sb.append(t.trim()).append("\n");
+                }
+            } else if (elem instanceof XWPFTable table) {
+                extractTable(table, sb);
+            }
+        }
+    }
+
+    private void extractTable(XWPFTable table, StringBuilder sb) {
+        for (XWPFTableRow row : table.getRows()) {
+            List<String> cells = new ArrayList<>();
+            for (XWPFTableCell cell : row.getTableCells()) {
+                StringBuilder cellBuf = new StringBuilder();
+                for (IBodyElement sub : cell.getBodyElements()) {
+                    if (sub instanceof XWPFParagraph p) {
+                        String pt = p.getText();
+                        if (pt != null && !pt.isBlank()) {
+                            if (!cellBuf.isEmpty()) cellBuf.append(" ");
+                            cellBuf.append(pt.trim());
+                        }
+                    } else if (sub instanceof XWPFTable nested) {
+                        StringBuilder nestedBuf = new StringBuilder();
+                        extractTable(nested, nestedBuf);
+                        String nt = nestedBuf.toString().trim();
+                        if (!nt.isEmpty()) {
+                            if (!cellBuf.isEmpty()) cellBuf.append(" ");
+                            cellBuf.append(nt.replaceAll("\\s+", " "));
+                        }
+                    }
+                }
+                String ct = cellBuf.toString().trim().replaceAll("\\s+", " ");
+                if (!ct.isEmpty()) {
+                    cells.add(ct);
+                }
+            }
+            if (!cells.isEmpty()) {
+                sb.append(String.join(" | ", cells)).append("\n");
+            }
+        }
+    }
+
+    private void collectTextBoxContent(Node node, StringBuilder out) {
+        if (node == null) return;
+        String localName = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+        if (localName != null && (localName.equals("txbxContent") || localName.endsWith(":txbxContent"))) {
+            collectXmlParagraphText(node, out);
+            return;
+        }
+        NodeList children = node.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            collectTextBoxContent(children.item(i), out);
+        }
+    }
+
+    private void collectXmlParagraphText(Node node, StringBuilder out) {
+        if (node == null) return;
+        String localName = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+        if (localName != null && (localName.equals("p") || localName.endsWith(":p"))) {
+            StringBuilder line = new StringBuilder();
+            collectXmlTextNodes(node, line);
+            String s = line.toString().trim();
+            if (!s.isEmpty()) {
+                out.append(s).append("\n");
+            }
+            return;
+        }
+        NodeList children = node.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            collectXmlParagraphText(children.item(i), out);
+        }
+    }
+
+    private void collectXmlTextNodes(Node node, StringBuilder line) {
+        if (node == null) return;
+        String localName = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+        if (localName != null && (localName.equals("t") || localName.endsWith(":t"))) {
+            String text = node.getTextContent();
+            if (text != null) line.append(text);
+            return;
+        }
+        NodeList children = node.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            collectXmlTextNodes(children.item(i), line);
+        }
+    }
+
+    /**
+     * Checks image pixel dimensions via ImageReader metadata BEFORE decoding pixels to prevent decompression-bomb OOM.
+     */
+    public void validateImageDimensions(File file) throws IOException {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(file)) {
+            if (iis == null) {
+                throw new BusinessException(400, "无法解析图片流，请确认图片格式正确");
+            }
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                throw new BusinessException(400, "不支持的图片编码格式，请转换为标准 PNG/JPG/BMP 后上传");
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                if (w <= 0 || h <= 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION || (long) w * h > MAX_IMAGE_PIXELS) {
+                    throw new BusinessException(400, "图片分辨率过大或异常（最大允许 8000×8000 且不超过 4000 万像素）");
+                }
+            } finally {
+                reader.dispose();
+            }
+        }
+    }
+
     private ExtractResult extractImage(File file) throws Exception {
         ExtractResult result = new ExtractResult();
+        validateImageDimensions(file);
         BufferedImage img = ImageIO.read(file);
         if (img == null) {
             throw new BusinessException(400, "无法读取图片内容，请确认图片未损坏");
@@ -248,20 +384,45 @@ public class DocumentTextExtractor {
             pb.redirectErrorStream(false);
             Process proc = pb.start();
 
-            String tsv;
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                StringBuilder out = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) {
-                    out.append(line).append("\n");
-                }
-                tsv = out.toString();
+            AtomicReference<String> stdoutRef = new AtomicReference<>("");
+            AtomicReference<String> stderrRef = new AtomicReference<>("");
+            Thread outThread = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder out = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        out.append(line).append("\n");
+                    }
+                    stdoutRef.set(out.toString());
+                } catch (IOException ignored) {}
+            }, "tesseract-stdout");
+            outThread.setDaemon(true);
+            Thread errThread = new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getErrorStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder err = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        if (err.length() < 2000) err.append(line).append("\n");
+                    }
+                    stderrRef.set(err.toString());
+                } catch (IOException ignored) {}
+            }, "tesseract-stderr");
+            errThread.setDaemon(true);
+            outThread.start();
+            errThread.start();
+
+            boolean finished = proc.waitFor(OCR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                throw new BusinessException(504, "OCR 识别超时（超过 " + OCR_TIMEOUT_SECONDS + " 秒），请上传更清晰的简历文件");
             }
-            int code = proc.waitFor();
+            outThread.join(2000);
+            errThread.join(2000);
+            int code = proc.exitValue();
             if (code != 0) {
-                log.warn("Tesseract exited with code {}", code);
+                log.warn("Tesseract exited with code {}: {}", code, stderrRef.get().trim());
             }
-            return parseTsvOutput(tsv);
+            return parseTsvOutput(stdoutRef.get());
         } finally {
             Files.deleteIfExists(tempImg);
         }

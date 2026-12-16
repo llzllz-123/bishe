@@ -26,12 +26,16 @@
             />
           </el-select>
         </div>
-        <div class="ac-field" style="flex: 1; min-width: 280px">
+        <div class="ac-field" style="flex: 1; min-width: 240px">
           <span class="ac-lbl">目标岗位</span>
           <el-select
             v-model="selectedJobId"
             filterable
-            placeholder="搜索并选择目标岗位 JD..."
+            remote
+            reserve-keyword
+            :remote-method="searchJobsRemote"
+            :loading="jobsSearching"
+            placeholder="输入关键词实时搜索目标岗位 JD..."
             style="width: 100%"
           >
             <el-option
@@ -104,7 +108,8 @@
       <div class="boss-card pad-card" style="margin-bottom: 18px">
         <h3 class="section-title">缺失核心技能与高频 JD 关键词补充清单（{{ advice.missingKeywords?.length || 0 }} 项）</h3>
         <el-empty v-if="!advice.missingKeywords?.length" description="核心技能覆盖全面，无明显高频关键词缺失" :image-size="48" />
-        <el-table v-else :data="advice.missingKeywords" stripe>
+        <div v-else class="table-scroll-wrap">
+          <el-table :data="advice.missingKeywords" stripe>
           <el-table-column label="关键词 / 技能" width="170">
             <template #default="{ row }">
               <strong style="color: var(--text-main)">{{ row.keyword }}</strong>
@@ -120,6 +125,7 @@
           <el-table-column prop="suggestedSection" label="建议补充位置" width="170" />
           <el-table-column prop="reason" label="缺口说明与补充方向" min-width="260" />
         </el-table>
+        </div>
       </div>
 
       <!-- 项目经历 STAR 法则改写对比（Diff 卡片） -->
@@ -137,9 +143,21 @@
               <span class="sc-idx">项目 {{ idx + 1 }}</span>
               <strong>{{ rw.projectName }}</strong>
             </div>
-            <el-button size="small" type="primary" plain @click="copyText(rw.rewrittenText)">
-              复制 STAR 润色文案
-            </el-button>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+              <el-button
+                v-if="auth.role === 'STUDENT'"
+                size="small"
+                type="success"
+                plain
+                :loading="applyingIdx === idx"
+                @click="applyStarToResume(rw, idx)"
+              >
+                一键回写到简历项目
+              </el-button>
+              <el-button size="small" type="primary" plain @click="copyText(rw.rewrittenText)">
+                复制 STAR 润色文案
+              </el-button>
+            </div>
           </div>
 
           <!-- Before / After 左右对比 -->
@@ -194,7 +212,7 @@
     </template>
 
     <!-- 历史优化建议抽屉 -->
-    <el-drawer v-model="historyDrawer" title="已保存的简历优化建议历史" size="460px">
+    <el-drawer v-model="historyDrawer" title="已保存的简历优化建议历史" size="min(460px, 94vw)">
       <el-empty v-if="!historyList.length" description="暂无保存记录" />
       <div v-else class="hist-list">
         <div
@@ -221,7 +239,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '../api/request'
 import { useAuthStore } from '../stores/auth'
 
@@ -230,9 +248,11 @@ const auth = useAuthStore()
 
 const resumes = ref([])
 const jobs = ref([])
+const jobsSearching = ref(false)
 const selectedResumeId = ref(null)
 const selectedJobId = ref(null)
 const generating = ref(false)
+const applyingIdx = ref(-1)
 const advice = ref(null)
 const historyList = ref([])
 const historyDrawer = ref(false)
@@ -277,10 +297,23 @@ async function init() {
     const hitR = resumes.value.find((r) => r.id === qResume)
     selectedResumeId.value = hitR ? hitR.id : resumes.value[0].id
   }
-  if (jobs.value.length > 0) {
-    const qJob = Number(route.query.jobId)
-    const hitJ = jobs.value.find((j) => j.job.id === qJob)
-    selectedJobId.value = hitJ ? hitJ.job.id : jobs.value[0].job.id
+  const qJob = Number(route.query.jobId)
+  if (qJob) {
+    let hitJ = jobs.value.find((j) => j.job.id === qJob)
+    if (!hitJ) {
+      try {
+        const fetched = await http.get(`/jobs/${qJob}`, { silentError: true })
+        if (fetched?.job?.id) {
+          jobs.value.unshift(fetched)
+          hitJ = fetched
+        }
+      } catch {
+        // Ignore if job not found
+      }
+    }
+    selectedJobId.value = hitJ ? hitJ.job.id : (jobs.value[0]?.job.id || null)
+  } else if (jobs.value.length > 0) {
+    selectedJobId.value = jobs.value[0].job.id
   }
 
   await loadHistory()
@@ -316,6 +349,85 @@ async function generate(forceRefresh = false) {
     await loadHistory()
   } finally {
     generating.value = false
+  }
+}
+
+async function searchJobsRemote(query) {
+  jobsSearching.value = true
+  try {
+    const resp = await http.get('/jobs', { params: { keyword: query || '', page: 1, size: 50 } })
+    jobs.value = resp.records || []
+  } finally {
+    jobsSearching.value = false
+  }
+}
+
+async function applyStarToResume(rw, idx) {
+  if (!selectedResumeId.value) return
+  if (rw.placeholdersToFill?.length) {
+    try {
+      await ElMessageBox.confirm(
+        '该润色文案包含待据实补充的量化占位符，回写后建议前往「人才画像 → 编辑简历」替换为你的真实数据。确认立即回写到简历吗？',
+        '确认应用 STAR 改写',
+        { type: 'info', confirmButtonText: '确认回写', cancelButtonText: '取消' }
+      )
+    } catch {
+      return
+    }
+  }
+  applyingIdx.value = idx
+  try {
+    const p = await http.get(`/resumes/${selectedResumeId.value}/profile`)
+    const projects = (p.projects || []).map((pr) => ({ ...pr }))
+    const target = projects.find((pr) => pr.projectName && rw.projectName && pr.projectName.includes(rw.projectName))
+      || projects[idx]
+      || projects[0]
+    if (target) {
+      target.description = rw.rewrittenText || target.description
+      if (rw.result) target.achievements = rw.result
+    } else {
+      projects.push({
+        projectName: rw.projectName || '核心项目经历',
+        roleName: '核心开发者',
+        techStack: '',
+        description: rw.rewrittenText || '',
+        achievements: rw.result || ''
+      })
+    }
+    const payload = {
+      title: p.resume.title,
+      candidateName: p.resume.candidateName,
+      gender: p.resume.gender,
+      age: p.resume.age,
+      phone: p.resume.phone,
+      email: p.resume.email,
+      currentCity: p.resume.currentCity,
+      highestDegreeLevel: p.resume.highestDegreeLevel,
+      highestDegreeName: p.resume.highestDegreeName,
+      graduationYear: p.resume.graduationYear,
+      totalExpYears: p.resume.totalExpYears,
+      expectedPosition: p.resume.expectedPosition,
+      expectedCity: p.resume.expectedCity,
+      expectedSalaryMin: p.resume.expectedSalaryMin,
+      expectedSalaryMax: p.resume.expectedSalaryMax,
+      jobType: p.resume.jobType,
+      selfSummary: p.resume.selfSummary,
+      profileSummary: p.resume.profileSummary,
+      certificates: p.certificates || [],
+      semanticTags: p.semanticTags || [],
+      educations: p.educations || [],
+      experiences: p.experiences || [],
+      projects,
+      skills: (p.skills || []).map((s) => ({
+        rawName: s.rawName || s.normalizedName,
+        normalizedName: s.normalizedName,
+        proficiency: s.proficiency || '熟悉'
+      }))
+    }
+    await http.put(`/resumes/${selectedResumeId.value}`, payload)
+    ElMessage.success(`已将「${rw.projectName}」STAR 改写回写至简历并自动刷新推荐向量！`)
+  } finally {
+    applyingIdx.value = -1
   }
 }
 
@@ -586,6 +698,18 @@ onMounted(init)
   .diff-grid,
   .star-four {
     grid-template-columns: 1fr;
+  }
+  .at-head,
+  .sc-top {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ac-field {
+    width: 100%;
+    min-width: 0 !important;
+  }
+  .ac-field :deep(.el-select) {
+    width: 100% !important;
   }
 }
 </style>

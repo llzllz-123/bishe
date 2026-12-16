@@ -99,6 +99,7 @@ public class MatchEngineService {
         private float[] vector;
         private Map<String, Double> candSkillProfMap;
         private String expAndProjTextLower;
+        private Set<String> expAndProjSkillsLower;
     }
 
     /**
@@ -540,12 +541,27 @@ public class MatchEngineService {
 
     public ResumeBundle loadResumeBundle(Resume resume) {
         Long rid = resume.getId();
+        return buildResumeBundle(
+                resume,
+                educationMapper.selectList(new LambdaQueryWrapper<ResumeEducation>().eq(ResumeEducation::getResumeId, rid)),
+                experienceMapper.selectList(new LambdaQueryWrapper<ResumeExperience>().eq(ResumeExperience::getResumeId, rid)),
+                projectMapper.selectList(new LambdaQueryWrapper<ResumeProject>().eq(ResumeProject::getResumeId, rid)),
+                resumeSkillMapper.selectList(new LambdaQueryWrapper<ResumeSkill>().eq(ResumeSkill::getResumeId, rid))
+        );
+    }
+
+    public ResumeBundle buildResumeBundle(
+            Resume resume,
+            List<ResumeEducation> edus,
+            List<ResumeExperience> exps,
+            List<ResumeProject> projs,
+            List<ResumeSkill> skills) {
         ResumeBundle b = new ResumeBundle();
         b.setResume(resume);
-        b.setEducations(educationMapper.selectList(new LambdaQueryWrapper<ResumeEducation>().eq(ResumeEducation::getResumeId, rid)));
-        b.setExperiences(experienceMapper.selectList(new LambdaQueryWrapper<ResumeExperience>().eq(ResumeExperience::getResumeId, rid)));
-        b.setProjects(projectMapper.selectList(new LambdaQueryWrapper<ResumeProject>().eq(ResumeProject::getResumeId, rid)));
-        b.setSkills(resumeSkillMapper.selectList(new LambdaQueryWrapper<ResumeSkill>().eq(ResumeSkill::getResumeId, rid)));
+        b.setEducations(edus == null ? List.of() : edus);
+        b.setExperiences(exps == null ? List.of() : exps);
+        b.setProjects(projs == null ? List.of() : projs);
+        b.setSkills(skills == null ? List.of() : skills);
         b.setVector(JobProfileService.parseVector(resume.getEmbeddingJson()));
 
         // Precompute candidate normalized skill proficiency map once per resume (avoids N+1 DB lookups in hot ranking loop)
@@ -564,11 +580,17 @@ public class MatchEngineService {
         }
         b.setCandSkillProfMap(candSkills);
 
-        String expAndProjText = (nullToEmpty(resume.getExpectedPosition()) + " "
+        String expAndProjTextRaw = nullToEmpty(resume.getExpectedPosition()) + " "
                 + b.getExperiences().stream().map(e -> nullToEmpty(e.getJobTitle()) + " " + nullToEmpty(e.getDescription())).collect(Collectors.joining(" ")) + " "
-                + b.getProjects().stream().map(p -> nullToEmpty(p.getProjectName()) + " " + nullToEmpty(p.getTechStack()) + " " + nullToEmpty(p.getDescription())).collect(Collectors.joining(" ")))
-                .toLowerCase(Locale.ROOT);
-        b.setExpAndProjTextLower(expAndProjText);
+                + b.getProjects().stream().map(p -> nullToEmpty(p.getProjectName()) + " " + nullToEmpty(p.getTechStack()) + " " + nullToEmpty(p.getDescription())).collect(Collectors.joining(" "));
+        b.setExpAndProjTextLower(expAndProjTextRaw.toLowerCase(Locale.ROOT));
+        Set<String> expSkills = new HashSet<>();
+        for (var ns : skillNormalizationService.extractFromText(expAndProjTextRaw)) {
+            if (ns.getNormalizedName() != null) {
+                expSkills.add(ns.getNormalizedName().trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        b.setExpAndProjSkillsLower(expSkills);
         return b;
     }
 
@@ -749,8 +771,9 @@ public class MatchEngineService {
         if (jSkills.isEmpty()) {
             relevancePart = 65.0;
         } else {
+            Set<String> extractedExpSkills = bundle.getExpAndProjSkillsLower();
             long hitInProjects = jSkills.stream()
-                    .filter(js -> expAndProjText.contains(js.getNormalizedName().toLowerCase(Locale.ROOT)))
+                    .filter(js -> matchesSkillInExperienceText(expAndProjText, extractedExpSkills, js.getNormalizedName()))
                     .count();
             double stackRatio = (double) hitInProjects / jSkills.size();
             // Role / category bonus
@@ -765,6 +788,21 @@ public class MatchEngineService {
         }
 
         return clamp(yearsPart * 0.50 + relevancePart * 0.50, 0.0, 100.0);
+    }
+
+    private boolean matchesSkillInExperienceText(String expTextLower, Set<String> extractedSkillsLower, String normalizedSkill) {
+        if (normalizedSkill == null || normalizedSkill.isBlank()) return false;
+        String sk = normalizedSkill.trim().toLowerCase(Locale.ROOT);
+        if (extractedSkillsLower != null && extractedSkillsLower.contains(sk)) {
+            return true;
+        }
+        if (expTextLower == null || expTextLower.isBlank()) return false;
+        // Strict word-boundary match for ASCII skills prevents "Java" matching "JavaScript" or "C" matching every word
+        if (sk.matches("^[a-z0-9.+#/\\-\\s]+$")) {
+            return java.util.regex.Pattern.compile("(?<![a-z0-9+#])" + java.util.regex.Pattern.quote(sk) + "(?![a-z0-9+#])")
+                    .matcher(expTextLower).find();
+        }
+        return expTextLower.contains(sk);
     }
 
     private double computeEducationDimension(int resumeDeg, int jobDeg) {
@@ -796,8 +834,12 @@ public class MatchEngineService {
         int jMin = jobMin == null || jobMin <= 0 ? 8 : jobMin;
         int jMax = jobMax == null || jobMax < jMin ? jMin + 5 : jobMax;
 
-        // Job pays higher than or fully covers expectation -> full score
-        if (jMin >= eMin) return 100.0;
+        // Job pays higher than or covers expectation, with mild decay for extreme seniority mismatch
+        if (jMin >= eMin) {
+            if (jMin > eMax * 2.5) return 58.0;
+            if (jMin > eMax * 1.8) return 80.0;
+            return 100.0;
+        }
         int overlapStart = Math.max(eMin, jMin);
         int overlapEnd = Math.min(eMax, jMax);
         if (overlapEnd >= overlapStart) {
@@ -938,11 +980,26 @@ public class MatchEngineService {
     }
 
     private void upsertMatchResult(MatchItemVO item, String resumeHash, String jobHash, MatchResult existing) {
+        String rHash = nullToEmpty(resumeHash);
+        String jHash = nullToEmpty(jobHash);
+        boolean hasNewAiExplain = item.getAiExplanation() != null && !item.getAiExplanation().isBlank()
+                && !item.isAiExplanationCached();
+        if (existing != null
+                && !hasNewAiExplain
+                && Objects.equals(existing.getResumeHash(), rHash)
+                && Objects.equals(existing.getJobHash(), jHash)
+                && existing.getTotalScore() != null
+                && Math.abs(existing.getTotalScore().doubleValue() - item.getTotalScore()) < 0.01
+                && Objects.equals(existing.getDegraded(), item.isDegraded() ? 1 : 0)) {
+            // Skip redundant DB UPDATE on read path when persisted snapshot is already identical
+            return;
+        }
+
         MatchResult mr = existing != null ? existing : new MatchResult();
         mr.setResumeId(item.getResumeId());
         mr.setJobId(item.getJobId());
-        mr.setResumeHash(nullToEmpty(resumeHash));
-        mr.setJobHash(nullToEmpty(jobHash));
+        mr.setResumeHash(rHash);
+        mr.setJobHash(jHash);
         mr.setTotalScore(BigDecimal.valueOf(item.getTotalScore()));
         mr.setSemanticScore(BigDecimal.valueOf(item.getSemanticScore()));
         mr.setSkillScore(BigDecimal.valueOf(item.getSkillScore()));
@@ -1008,7 +1065,10 @@ public class MatchEngineService {
             Long resumeId, String resumeHash, String weightSig,
             boolean mockFailure, boolean onlyQualified,
             String city, String jobType, String categoryGroup, String category, int topN) {
+        String catalogVer = jobProfileService.getCatalogVersion();
+        String resumeVer = jobProfileService.getResumeCacheVersion(resumeId);
         String raw = String.join("|",
+                catalogVer, resumeVer,
                 nullToEmpty(resumeHash), weightSig, String.valueOf(mockFailure),
                 String.valueOf(onlyQualified), city, jobType, categoryGroup, category, String.valueOf(topN));
         return JobProfileService.MATCH_REC_CACHE_PREFIX + resumeId + ":" + JsonUtil.sha256(raw).substring(0, 16);
@@ -1033,9 +1093,28 @@ public class MatchEngineService {
         for (String part : lower.split("[\\s,，、/|()（）\\[\\]【】;；:：.。!！?？\\-]+")) {
             if (part.length() >= 2) {
                 tokens.add(part);
+                // Extract CJK bigrams so unsegmented Chinese phrases match accurately in degraded mode
+                StringBuilder cjkRun = new StringBuilder();
+                for (int i = 0; i < part.length(); i++) {
+                    char ch = part.charAt(i);
+                    if (ch >= 0x4E00 && ch <= 0x9FFF) {
+                        cjkRun.append(ch);
+                    } else {
+                        addCjkBigrams(cjkRun, tokens);
+                        cjkRun.setLength(0);
+                    }
+                }
+                addCjkBigrams(cjkRun, tokens);
             }
         }
         return tokens;
+    }
+
+    private void addCjkBigrams(StringBuilder cjkRun, Set<String> tokens) {
+        if (cjkRun.length() < 2) return;
+        for (int i = 0; i < cjkRun.length() - 1; i++) {
+            tokens.add(cjkRun.substring(i, i + 2));
+        }
     }
 
     private double diceCoefficient(Set<String> a, Set<String> b) {
@@ -1055,7 +1134,7 @@ public class MatchEngineService {
     private double parsePositiveDouble(String val, double def) {
         try {
             double d = Double.parseDouble(val.trim());
-            return d >= 0 ? d : def;
+            return (Double.isFinite(d) && d >= 0 && d <= 10.0) ? d : def;
         } catch (Exception e) {
             return def;
         }

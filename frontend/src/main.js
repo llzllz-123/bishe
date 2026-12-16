@@ -1,9 +1,26 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import 'element-plus/dist/index.css'
-import * as ElementPlusIconsVue from '@element-plus/icons-vue'
+import { ElLoadingDirective } from 'element-plus'
+import 'element-plus/es/components/base/style/css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/message-box/style/css'
+import 'element-plus/es/components/loading/style/css'
+import {
+  ArrowDown,
+  Briefcase,
+  Delete,
+  Edit,
+  Location,
+  Lock,
+  Menu,
+  Plus,
+  Refresh,
+  School,
+  Search,
+  Star,
+  UploadFilled,
+  User
+} from '@element-plus/icons-vue'
 import './styles/theme.css'
 import App from './App.vue'
 import router from './router'
@@ -11,9 +28,25 @@ import router from './router'
 const app = createApp(App)
 app.use(createPinia())
 app.use(router)
-app.use(ElementPlus, { locale: zhCn })
+app.directive('loading', ElLoadingDirective)
 
-for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+const USED_ICONS = {
+  ArrowDown,
+  Briefcase,
+  Delete,
+  Edit,
+  Location,
+  Lock,
+  Menu,
+  Plus,
+  Refresh,
+  School,
+  Search,
+  Star,
+  UploadFilled,
+  User
+}
+for (const [key, component] of Object.entries(USED_ICONS)) {
   app.component(key, component)
 }
 

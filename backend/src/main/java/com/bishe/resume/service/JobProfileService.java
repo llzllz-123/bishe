@@ -23,6 +23,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class JobProfileService {
     public static final String MATCH_REC_CACHE_PREFIX = "match:rec:";
+    public static final String MATCH_CATALOG_VER_KEY = "match:catalog:ver";
+    public static final String MATCH_RESUME_VER_PREFIX = "match:resume:ver:";
 
     private final JobMapper jobMapper;
     private final JobSkillMapper jobSkillMapper;
@@ -122,26 +124,45 @@ public class JobProfileService {
         return embeddedCount;
     }
 
-    public void evictAllMatchCaches() {
+    public String getCatalogVersion() {
         try {
-            Set<String> keys = redisTemplate.keys(MATCH_REC_CACHE_PREFIX + "*");
-            if (keys != null && !keys.isEmpty()) {
-                redisTemplate.delete(keys);
-            }
+            String v = redisTemplate.opsForValue().get(MATCH_CATALOG_VER_KEY);
+            return (v == null || v.isBlank()) ? "0" : v;
         } catch (Exception e) {
-            log.warn("Failed to evict match caches: {}", e.getMessage());
+            return "0";
         }
     }
 
+    public String getResumeCacheVersion(Long resumeId) {
+        if (resumeId == null) return "0";
+        try {
+            String v = redisTemplate.opsForValue().get(MATCH_RESUME_VER_PREFIX + resumeId);
+            return (v == null || v.isBlank()) ? "0" : v;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    /**
+     * O(1) non-blocking global recommendation cache invalidation via version key bump (avoids Redis KEYS *).
+     */
+    public void evictAllMatchCaches() {
+        try {
+            redisTemplate.opsForValue().increment(MATCH_CATALOG_VER_KEY);
+        } catch (Exception e) {
+            log.warn("Failed to bump global match cache version: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * O(1) per-resume recommendation cache invalidation via version key bump (avoids Redis KEYS *).
+     */
     public void evictResumeMatchCaches(Long resumeId) {
         if (resumeId == null) return;
         try {
-            Set<String> keys = redisTemplate.keys(MATCH_REC_CACHE_PREFIX + resumeId + ":*");
-            if (keys != null && !keys.isEmpty()) {
-                redisTemplate.delete(keys);
-            }
+            redisTemplate.opsForValue().increment(MATCH_RESUME_VER_PREFIX + resumeId);
         } catch (Exception e) {
-            log.warn("Failed to evict match cache for resume {}: {}", resumeId, e.getMessage());
+            log.warn("Failed to bump match cache version for resume {}: {}", resumeId, e.getMessage());
         }
     }
 

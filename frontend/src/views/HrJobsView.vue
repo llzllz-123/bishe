@@ -11,12 +11,26 @@
     </div>
 
     <div class="boss-card" style="padding: 18px">
-      <el-table :data="jobs" v-loading="loading" stripe>
+      <div class="status-filter-row">
+        <el-radio-group v-model="statusFilter" size="small">
+          <el-radio-button value="ALL">全部 ({{ jobs.length }})</el-radio-button>
+          <el-radio-button value="PUBLISHED">已上架 ({{ countByStatus('PUBLISHED') }})</el-radio-button>
+          <el-radio-button value="PENDING_REVIEW">待审核 ({{ countByStatus('PENDING_REVIEW') }})</el-radio-button>
+          <el-radio-button value="REJECTED">已驳回 ({{ countByStatus('REJECTED') }})</el-radio-button>
+          <el-radio-button value="OFFLINE">已下架 ({{ countByStatus('OFFLINE') }})</el-radio-button>
+        </el-radio-group>
+      </div>
+
+      <div class="table-scroll-wrap">
+      <el-table :data="filteredJobs" v-loading="loading" stripe>
         <el-table-column label="岗位名称" min-width="220">
           <template #default="{ row }">
             <div style="font-weight: 600">{{ row.job.title }}</div>
             <div style="font-size: 12px; color: var(--text-muted)">
-              {{ row.job.city }} · {{ row.job.category }} · {{ row.job.expLabel }} · {{ row.job.degreeName }}
+              {{ row.job.city }}{{ row.job.district ? '·' + row.job.district : '' }} · {{ row.job.category }} · {{ row.job.expLabel }} · {{ row.job.degreeName }}
+            </div>
+            <div v-if="row.job.status === 'REJECTED' && row.job.rejectReason" class="reject-reason-tip">
+              驳回原因：{{ row.job.rejectReason }}
             </div>
           </template>
         </el-table-column>
@@ -51,12 +65,18 @@
               type="primary"
               @click="router.push({ path: '/hr-candidates', query: { jobId: row.job.id } })"
             >匹配候选人</el-button>
-            <el-button link type="primary" @click="openDrawer(row)">编辑</el-button>
+            <el-button
+              v-if="row.job.status === 'REJECTED'"
+              link
+              type="warning"
+              @click="openDrawer(row)"
+            >修改并重新提审</el-button>
+            <el-button v-else link type="primary" @click="openDrawer(row)">编辑</el-button>
             <el-button
               v-if="row.job.status === 'PUBLISHED'"
               link
               type="warning"
-              @click="changeStatus(row.job.id, 'OFFLINE')"
+              @click="confirmOffline(row)"
             >下架</el-button>
             <el-button
               v-if="row.job.status === 'OFFLINE'"
@@ -67,10 +87,11 @@
           </template>
         </el-table-column>
       </el-table>
+      </div>
     </div>
 
     <!-- 发布/编辑抽屉 -->
-    <el-drawer v-model="drawerVisible" :title="editingId ? '编辑岗位' : '发布新岗位'" size="640px">
+    <el-drawer v-model="drawerVisible" :title="editingId ? '编辑岗位' : '发布新岗位'" size="min(640px, 94vw)">
       <!-- 一键粘贴 JD AI 解析回填卡片 -->
       <div class="jd-parse-box">
         <div class="jp-head">
@@ -130,17 +151,22 @@
               <el-input v-model="form.city" placeholder="广州" />
             </el-form-item>
           </el-col>
-          <el-col :span="8">
+          <el-col :xs="12" :sm="8">
             <el-form-item label="最低月薪(K)">
               <el-input-number v-model="form.salaryMin" :min="1" :max="100" style="width: 100%" />
             </el-form-item>
           </el-col>
-          <el-col :span="8">
+          <el-col :xs="12" :sm="8">
             <el-form-item label="最高月薪(K)">
               <el-input-number v-model="form.salaryMax" :min="1" :max="150" style="width: 100%" />
             </el-form-item>
           </el-col>
-          <el-col :span="8">
+          <el-col :xs="12" :sm="8">
+            <el-form-item label="年薪月数">
+              <el-input-number v-model="form.salaryMonths" :min="12" :max="24" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="12" :sm="8">
             <el-form-item label="最低学历">
               <el-select v-model="form.degreeLevel" style="width: 100%">
                 <el-option :value="1" label="大专" />
@@ -148,6 +174,26 @@
                 <el-option :value="3" label="硕士" />
                 <el-option :value="4" label="博士" />
               </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="12" :sm="8">
+            <el-form-item label="最少经验(年)">
+              <el-input-number v-model="form.expMinYears" :min="0" :max="20" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="12" :sm="8">
+            <el-form-item label="最多经验(年)">
+              <el-input-number v-model="form.expMaxYears" :min="0" :max="25" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="12" :sm="8">
+            <el-form-item label="所在区域">
+              <el-input v-model="form.district" placeholder="如：天河区" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="16">
+            <el-form-item label="详细办公地址">
+              <el-input v-model="form.address" placeholder="如：科韵路软件园 A 座 12 楼" />
             </el-form-item>
           </el-col>
         </el-row>
@@ -177,12 +223,14 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '../api/request'
+import { formatJobStatus, jobStatusTagType } from '../constants/enums'
 
 const router = useRouter()
+const statusFilter = ref('ALL')
 const categoryTree = ref([])
 const categoryPath = ref(['互联网与IT技术', '后端开发'])
 const loading = ref(false)
@@ -216,11 +264,20 @@ const form = reactive({
   requirements: ''
 })
 
+const filteredJobs = computed(() => {
+  if (statusFilter.value === 'ALL') return jobs.value
+  return jobs.value.filter((x) => x.job.status === statusFilter.value)
+})
+
+function countByStatus(st) {
+  return jobs.value.filter((x) => x.job.status === st).length
+}
+
 function statusLabel(st) {
-  return { PUBLISHED: '已发布', PENDING_REVIEW: '待审核', REJECTED: '已驳回', OFFLINE: '已下架' }[st] || st
+  return formatJobStatus(st)
 }
 function statusType(st) {
-  return { PUBLISHED: 'success', PENDING_REVIEW: 'warning', REJECTED: 'danger', OFFLINE: 'info' }[st] || 'info'
+  return jobStatusTagType(st)
 }
 
 function onCategoryChange(val) {
@@ -371,6 +428,19 @@ async function saveJob() {
   }
 }
 
+async function confirmOffline(row) {
+  try {
+    await ElMessageBox.confirm(`确认将岗位「${row.job.title}」下架吗？下架后将不再出现在职位广场和推荐池。`, '下架确认', {
+      type: 'warning',
+      confirmButtonText: '确认下架',
+      cancelButtonText: '取消'
+    })
+  } catch {
+    return
+  }
+  await changeStatus(row.job.id, 'OFFLINE')
+}
+
 async function changeStatus(id, status) {
   await http.patch(`/jobs/${id}/status`, { status })
   ElMessage.success('岗位状态已更新')
@@ -386,7 +456,22 @@ onMounted(loadJobs)
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-bottom: 18px;
+}
+.status-filter-row {
+  margin-bottom: 14px;
+  overflow-x: auto;
+}
+.reject-reason-tip {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #dc2626;
+  background: #fef2f2;
+  padding: 3px 8px;
+  border-radius: 4px;
+  display: inline-block;
 }
 .jd-parse-box {
   background: linear-gradient(135deg, #f0fbfa 0%, #f8fafc 100%);

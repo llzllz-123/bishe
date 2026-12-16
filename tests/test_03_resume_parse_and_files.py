@@ -51,6 +51,7 @@ def test_api_parse_05_06_07_reject_spoofed_corrupt_and_unsupported_files(ephemer
         ("malware.exe", b"MZ\x90\x00\x03\x00\x00\x00executable", "application/octet-stream"),
         ("archive.zip", b"PK\x03\x04\x14\x00zipfile", "application/zip"),
         ("shell.php.pdf", b"<?php echo 1; ?>fake pdf header", "application/pdf"),
+        ("resume.webp", b"RIFF\x24\x00\x00\x00WEBPfake", "image/webp"),
     ]
     for fname, content, mime in bad_files:
         r = c.post("/resume-tasks/upload", files={"file": (fname, io.BytesIO(content), mime)})
@@ -94,9 +95,17 @@ def test_api_parse_01_04_08_09_end_to_end_parse_desensitize_and_delete(ephemeral
     assert draft.get("candidateName"), "未抽取到候选人姓名"
     assert len(draft.get("skills") or []) >= 3, f"抽取技能偏少: {draft.get('skills')}"
 
-    # 本人可预览原文件
+    # 本人可凭 Bearer Header 预览原文件，但 URL ?token= 鉴权已被禁用（P0-4 安全加固）
     r_file = c.get(f"/resume-tasks/{task_id}/file")
     assert r_file.status_code == 200 and r_file.content.startswith(b"%PDF")
+
+    import requests as _req
+    r_url_tok = _req.get(
+        f"{c.base_url}/resume-tasks/{task_id}/file",
+        params={"token": c.token},
+        timeout=10,
+    )
+    assert r_url_tok.status_code == 401, f"URL query token 不应允许鉴权，实际 status={r_url_tok.status_code}"
 
     # 确认入库生成人才画像
     r_conf = c.post(f"/resume-tasks/{task_id}/confirm", json=draft)

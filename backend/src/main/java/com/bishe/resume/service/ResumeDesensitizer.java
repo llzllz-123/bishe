@@ -17,6 +17,8 @@ public class ResumeDesensitizer {
     private static final Pattern PHONE_PATTERN = Pattern.compile("(?<!\\d)((?:\\+?86[\\s\\-]?)?1[3-9]\\d[\\s\\-]?\\d{4}[\\s\\-]?\\d{4})(?!\\d)");
     private static final Pattern EMAIL_PATTERN = Pattern.compile("[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}");
     private static final Pattern ID_CARD_PATTERN = Pattern.compile("(?<!\\d)([1-9]\\d{5}(19|20)\\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])\\d{3}[0-9Xx])(?!\\d)");
+    private static final Pattern WECHAT_PATTERN = Pattern.compile("((?:微信号?|WeChat|wechat|WX|wx)\\s*[:：\\s]\\s*)([a-zA-Z][a-zA-Z0-9_\\-]{4,19})");
+    private static final Pattern QQ_PATTERN = Pattern.compile("((?:QQ号?|qq号?)\\s*[:：\\s]\\s*)([1-9]\\d{4,11})(?!\\d)");
 
     @Data
     public static class DesensitizeResult {
@@ -73,9 +75,46 @@ public class ResumeDesensitizer {
             em.appendReplacement(sbEmail, Matcher.quoteReplacement(ph));
         }
         em.appendTail(sbEmail);
+        text = sbEmail.toString();
 
-        res.setDesensitizedText(sbEmail.toString());
+        // 4. WeChat ID
+        Matcher wm = WECHAT_PATTERN.matcher(text);
+        StringBuffer sbWechat = new StringBuffer();
+        int wIdx = 1;
+        while (wm.find()) {
+            String prefix = wm.group(1);
+            String val = wm.group(2);
+            String ph = "[WECHAT_" + wIdx++ + "]";
+            res.getPlaceholderMap().put(ph, val);
+            wm.appendReplacement(sbWechat, Matcher.quoteReplacement(prefix + ph));
+        }
+        wm.appendTail(sbWechat);
+        text = sbWechat.toString();
+
+        // 5. QQ Number
+        Matcher qm = QQ_PATTERN.matcher(text);
+        StringBuffer sbQq = new StringBuffer();
+        int qIdx = 1;
+        while (qm.find()) {
+            String prefix = qm.group(1);
+            String val = qm.group(2);
+            String ph = "[QQ_" + qIdx++ + "]";
+            res.getPlaceholderMap().put(ph, val);
+            qm.appendReplacement(sbQq, Matcher.quoteReplacement(prefix + ph));
+        }
+        qm.appendTail(sbQq);
+
+        res.setDesensitizedText(sbQq.toString());
         return res;
+    }
+
+    public String restoreText(String text, Map<String, String> map) {
+        if (text == null || text.isBlank() || map == null || map.isEmpty()) return text;
+        String out = text;
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            out = out.replace(e.getKey(), e.getValue());
+        }
+        return out;
     }
 
     public String restoreValue(String value, Map<String, String> map, String fallback) {

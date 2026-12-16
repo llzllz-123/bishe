@@ -24,6 +24,9 @@
           <el-button type="success" plain :loading="syncingLive" @click="syncLiveJobsByResume">
             按我的简历联网发现新岗位
           </el-button>
+          <el-button v-if="auth.role === 'STUDENT'" plain @click="openDislikedDrawer">
+            已屏蔽岗位管理
+          </el-button>
         </div>
 
         <div class="rh-status" v-if="recData">
@@ -367,7 +370,7 @@
                 <el-button
                   type="primary"
                   size="small"
-                  :loading="explaining"
+                  :loading="explainingJobId === activeItem.jobId"
                   @click="runAiExplain(!!activeItem.aiExplanation)"
                 >
                   {{ activeItem.aiExplanation ? '重新生成 AI 深度分析' : '一键生成 DeepSeek 深度分析' }}
@@ -400,6 +403,23 @@
         </div>
       </div>
     </div>
+
+    <!-- 已屏蔽（不感兴趣）岗位管理抽屉 -->
+    <el-drawer v-model="dislikedDrawer" title="已屏蔽岗位管理（取消后恢复推荐）" size="min(460px, 94vw)">
+      <el-skeleton v-if="dislikedLoading" :rows="4" animated />
+      <el-empty v-else-if="!dislikedJobs.length" description="暂无已屏蔽岗位" :image-size="60" />
+      <div v-else style="display: flex; flex-direction: column; gap: 10px">
+        <div v-for="dj in dislikedJobs" :key="dj.job.id" class="disliked-row">
+          <div style="min-width: 0">
+            <div style="font-weight: 600; font-size: 14px">{{ dj.job.title }}</div>
+            <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px">
+              {{ dj.company?.name }} · {{ dj.job.city }} · {{ dj.job.salaryMin }}-{{ dj.job.salaryMax }}K
+            </div>
+          </div>
+          <el-button size="small" type="primary" plain @click="undoDislike(dj.job.id)">恢复推荐</el-button>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -407,7 +427,7 @@
 import { ref, reactive, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import * as echarts from 'echarts'
+import { useEChart } from '../composables/useEChart'
 import http from '../api/request'
 import { useAuthStore } from '../stores/auth'
 
@@ -424,10 +444,14 @@ const selectedResumeId = ref(null)
 const loading = ref(false)
 const applying = ref(false)
 const syncingLive = ref(false)
-const explaining = ref(false)
+const explainingJobId = ref(null)
 const recData = ref(null)
 const items = ref([])
 const activeItem = ref(null)
+
+const dislikedDrawer = ref(false)
+const dislikedLoading = ref(false)
+const dislikedJobs = ref([])
 
 const filters = reactive({
   city: '全部',
@@ -439,7 +463,8 @@ const filters = reactive({
 })
 
 const radarRef = ref(null)
-let radarChart = null
+const radarChart = useEChart(radarRef)
+let recAbortCtrl = null
 
 function pct(w) {
   return Math.round((Number(w) || 0) * 100) + '%'
@@ -521,9 +546,15 @@ async function syncLiveJobsByResume() {
 
 async function loadRecommendations(forceRefresh = false) {
   if (!selectedResumeId.value) return
+  if (recAbortCtrl) {
+    recAbortCtrl.abort()
+  }
+  recAbortCtrl = new AbortController()
+  const signal = recAbortCtrl.signal
   loading.value = true
   try {
     const data = await http.get('/match/recommendations', {
+      signal,
       params: {
         resumeId: selectedResumeId.value,
         city: filters.city,
@@ -538,8 +569,13 @@ async function loadRecommendations(forceRefresh = false) {
     recData.value = data
     items.value = data.items || []
     activeItem.value = items.value.length > 0 ? items.value[0] : null
+  } catch (err) {
+    if (err?.code === 'ERR_CANCELED') return
+    throw err
   } finally {
-    loading.value = false
+    if (recAbortCtrl?.signal === signal) {
+      loading.value = false
+    }
   }
   await nextTick()
   renderRadar()
@@ -563,20 +599,34 @@ function resetFilters() {
 
 async function runAiExplain(forceRefresh = false) {
   if (!activeItem.value || !selectedResumeId.value) return
-  explaining.value = true
+  const targetJobId = activeItem.value.jobId
+  const targetResumeId = selectedResumeId.value
+  explainingJobId.value = targetJobId
   try {
     const res = await http.post('/match/explain', {
-      resumeId: selectedResumeId.value,
-      jobId: activeItem.value.jobId,
+      resumeId: targetResumeId,
+      jobId: targetJobId,
       forceRefresh
     })
-    activeItem.value.aiExplanation = res.aiExplanation
-    activeItem.value.aiModel = res.aiModel
-    activeItem.value.aiExplanationCached = res.aiExplanationCached
-    activeItem.value.degraded = res.degraded
+    // Guard against async race condition when user switches job cards while LLM is streaming
+    const targetItem = items.value.find((x) => x.jobId === targetJobId)
+    if (targetItem) {
+      targetItem.aiExplanation = res.aiExplanation
+      targetItem.aiModel = res.aiModel
+      targetItem.aiExplanationCached = res.aiExplanationCached
+      targetItem.degraded = res.degraded
+    }
+    if (activeItem.value?.jobId === targetJobId) {
+      activeItem.value.aiExplanation = res.aiExplanation
+      activeItem.value.aiModel = res.aiModel
+      activeItem.value.aiExplanationCached = res.aiExplanationCached
+      activeItem.value.degraded = res.degraded
+    }
     ElMessage.success(res.aiExplanationCached ? '已读取缓存的 AI 深度匹配分析' : 'AI 深度匹配分析已生成')
   } finally {
-    explaining.value = false
+    if (explainingJobId.value === targetJobId) {
+      explainingJobId.value = null
+    }
   }
 }
 
@@ -602,13 +652,30 @@ async function toggleFavorite(item) {
 
 async function markDislike(item) {
   await http.post(`/jobs/${item.jobId}/behavior`, { action: 'DISLIKE' })
-  ElMessage.success('已标记不感兴趣，后续推荐将自动过滤该岗位')
+  ElMessage.success('已移出推荐，可随时在右上角「已屏蔽岗位管理」中恢复')
   items.value = items.value.filter((x) => x.jobId !== item.jobId)
   if (activeItem.value?.jobId === item.jobId) {
     activeItem.value = items.value.length > 0 ? items.value[0] : null
     await nextTick()
     renderRadar()
   }
+}
+
+async function openDislikedDrawer() {
+  dislikedDrawer.value = true
+  dislikedLoading.value = true
+  try {
+    dislikedJobs.value = (await http.get('/jobs/disliked')) || []
+  } finally {
+    dislikedLoading.value = false
+  }
+}
+
+async function undoDislike(jobId) {
+  await http.post(`/jobs/${jobId}/behavior`, { action: 'DISLIKE' })
+  dislikedJobs.value = dislikedJobs.value.filter((j) => j.job.id !== jobId)
+  ElMessage.success('已取消屏蔽，正在刷新推荐列表')
+  await loadRecommendations(true)
 }
 
 function goAdvice(item) {
@@ -620,8 +687,6 @@ function goAdvice(item) {
 
 function renderRadar() {
   if (!activeItem.value || !radarRef.value) return
-  radarChart?.dispose()
-  radarChart = echarts.init(radarRef.value)
   const dims = activeItem.value.dimensions || []
   radarChart.setOption({
     radar: {
@@ -648,18 +713,12 @@ function renderRadar() {
   })
 }
 
-function handleResize() {
-  radarChart?.resize()
-}
-
 onMounted(() => {
   init()
-  window.addEventListener('resize', handleResize)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', handleResize)
-  radarChart?.dispose()
+  if (recAbortCtrl) recAbortCtrl.abort()
 })
 </script>
 
@@ -1069,6 +1128,16 @@ onUnmounted(() => {
   line-height: 1.75;
   color: #4b5563;
 }
+.disliked-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-light);
+  background: #fafbfc;
+}
 @media (max-width: 1024px) {
   .split-layout,
   .radar-section {
@@ -1076,6 +1145,22 @@ onUnmounted(() => {
   }
   .detail-col {
     position: static;
+  }
+  .detail-card {
+    max-height: none;
+    padding: 16px;
+  }
+}
+@media (max-width: 640px) {
+  .dc-head {
+    flex-direction: column;
+  }
+  .wb-stat {
+    margin-left: 0;
+  }
+  .rh-left :deep(.el-select),
+  .rf-group :deep(.el-cascader) {
+    width: 100% !important;
   }
 }
 </style>

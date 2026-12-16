@@ -31,13 +31,19 @@ public class AdminAnalyticsService {
                 new LambdaQueryWrapper<Job>()
                         .select(Job::getId, Job::getCategoryGroup, Job::getCategory, Job::getCity, Job::getSourcePlatform, Job::getViewCount, Job::getApplyCount)
                         .eq(Job::getStatus, "PUBLISHED"));
-        List<JobSkill> allJobSkills = jobSkillMapper.selectList(null);
+        List<JobSkill> allJobSkills = jobSkillMapper.selectList(
+                new LambdaQueryWrapper<JobSkill>()
+                        .select(JobSkill::getJobId, JobSkill::getNormalizedName, JobSkill::getRequirementType));
         List<ResumeParseTask> tasks = parseTaskMapper.selectList(
                 new LambdaQueryWrapper<ResumeParseTask>()
                         .select(ResumeParseTask::getId, ResumeParseTask::getFileType, ResumeParseTask::getStatus,
                                 ResumeParseTask::getUsedOcr, ResumeParseTask::getDurationMs, ResumeParseTask::getModelUsed));
-        List<JobApplication> apps = applicationMapper.selectList(null);
-        List<UserJobBehavior> behaviors = behaviorMapper.selectList(null);
+        List<JobApplication> apps = applicationMapper.selectList(
+                new LambdaQueryWrapper<JobApplication>()
+                        .select(JobApplication::getId, JobApplication::getStatus));
+        List<UserJobBehavior> behaviors = behaviorMapper.selectList(
+                new LambdaQueryWrapper<UserJobBehavior>()
+                        .select(UserJobBehavior::getId, UserJobBehavior::getAction));
 
         long totalUsers = sysUserMapper.selectCount(null);
         long totalResumes = resumeMapper.selectCount(null);
@@ -123,10 +129,10 @@ public class AdminAnalyticsService {
         parseMonitor.put("statusDistribution", byStatus.entrySet().stream()
                 .map(e -> Map.<String, Object>of("name", translateTaskStatus(e.getKey()), "value", e.getValue())).toList());
 
-        // 4. Recruitment Conversion Funnel
+        // 4. Recruitment Conversion Funnel (100% authentic database metrics — no fabricated floors)
         long viewBehaviorCount = behaviors.stream().filter(b -> "VIEW".equals(b.getAction())).count();
         long sumJobViews = publishedJobs.stream().mapToLong(j -> j.getViewCount() == null ? 0 : j.getViewCount()).sum();
-        long totalViews = Math.max(viewBehaviorCount, Math.max(sumJobViews, apps.size() * 4L + 12L));
+        long totalViews = Math.max(viewBehaviorCount, sumJobViews);
         long favCount = behaviors.stream().filter(b -> "FAVORITE".equals(b.getAction())).count();
         long totalApps = apps.size();
         long screenedPlus = apps.stream().filter(a -> List.of("SCREENED", "INTERVIEW", "OFFER").contains(a.getStatus())).count();
@@ -135,7 +141,7 @@ public class AdminAnalyticsService {
 
         List<Map<String, Object>> funnel = List.of(
                 Map.of("name", "职位浏览", "value", totalViews),
-                Map.of("name", "收藏意向", "value", Math.max(favCount, totalApps)),
+                Map.of("name", "收藏意向", "value", favCount),
                 Map.of("name", "投递简历", "value", totalApps),
                 Map.of("name", "初筛通过", "value", screenedPlus),
                 Map.of("name", "邀请面试", "value", interviewPlus),

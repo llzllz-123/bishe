@@ -2,7 +2,9 @@ package com.bishe.resume.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.bishe.resume.common.BusinessException;
+import com.bishe.resume.common.JsonUtil;
 import com.bishe.resume.config.CurrentUser;
+import com.bishe.resume.config.JwtAuthFilter;
 import com.bishe.resume.config.JwtUtil;
 import com.bishe.resume.dto.AuthResponse;
 import com.bishe.resume.dto.LoginRequest;
@@ -24,7 +26,9 @@ import java.util.Locale;
 @RequiredArgsConstructor
 public class AuthService {
     private static final String LOGIN_FAIL_PREFIX = "auth:login:fail:";
+    private static final String LOGIN_IP_FAIL_PREFIX = "auth:login:ipfail:";
     private static final int MAX_LOGIN_FAILURES = 6;
+    private static final int MAX_IP_SPRAY_FAILURES = 30;
     private static final Duration LOCK_DURATION = Duration.ofMinutes(5);
 
     private final SysUserMapper sysUserMapper;
@@ -34,59 +38,50 @@ public class AuthService {
     private final StringRedisTemplate redisTemplate;
 
     public AuthResponse login(LoginRequest req) {
+        return login(req, "local");
+    }
+
+    public AuthResponse login(LoginRequest req, String clientIp) {
         String uname = req.getUsername().trim();
-        String failKey = LOGIN_FAIL_PREFIX + uname.toLowerCase(Locale.ROOT);
-        int currentFails = getLoginFailCount(failKey);
-        if (currentFails >= MAX_LOGIN_FAILURES) {
-            throw new BusinessException(429, "密码连续错误次数过多，账号已临时锁定 5 分钟，请稍后再试");
+        String safeIp = (clientIp == null || clientIp.isBlank()) ? "unknown" : clientIp.trim();
+        // Dual-dimension rate limiting: IP+username prevents cross-IP account DoS; IP-level stops password spraying
+        String pairKey = LOGIN_FAIL_PREFIX + safeIp + ":" + uname.toLowerCase(Locale.ROOT);
+        String ipKey = LOGIN_IP_FAIL_PREFIX + safeIp;
+
+        if (getLoginFailCount(pairKey) >= MAX_LOGIN_FAILURES || getLoginFailCount(ipKey) >= MAX_IP_SPRAY_FAILURES) {
+            throw new BusinessException(429, "密码连续错误次数过多，请 5 分钟后再试");
         }
 
         SysUser user = sysUserMapper.selectOne(new LambdaQueryWrapper<SysUser>()
                 .eq(SysUser::getUsername, uname));
         if (user == null || !passwordEncoder.matches(req.getPassword(), user.getPasswordHash())) {
-            int afterFails = incrementLoginFailCount(failKey);
-            if (afterFails >= MAX_LOGIN_FAILURES) {
-                throw new BusinessException(429, "密码连续错误次数过多，账号已临时锁定 5 分钟，请稍后再试");
+            int pairFails = incrementLoginFailCount(pairKey);
+            int ipFails = incrementLoginFailCount(ipKey);
+            if (pairFails >= MAX_LOGIN_FAILURES || ipFails >= MAX_IP_SPRAY_FAILURES) {
+                throw new BusinessException(429, "密码连续错误次数过多，请 5 分钟后再试");
             }
             throw new BusinessException(400, "用户名或密码错误");
         }
-        clearLoginFailCount(failKey);
+        clearLoginFailCount(pairKey);
         if (user.getStatus() == null || user.getStatus() != 1) {
             throw new BusinessException(403, "账号已被禁用，请联系管理员");
         }
-        return buildAuthResponse(user);
+        return buildAuthResponse(user, true);
     }
 
-    private int getLoginFailCount(String key) {
+    public void logout(String bearerHeader) {
+        if (bearerHeader == null || !bearerHeader.startsWith("Bearer ")) return;
+        String token = bearerHeader.substring(7).trim();
+        if (token.isEmpty()) return;
         try {
-            String val = redisTemplate.opsForValue().get(key);
-            return val == null ? 0 : Integer.parseInt(val.trim());
-        } catch (Exception ignored) {
-            return 0;
-        }
-    }
-
-    private int incrementLoginFailCount(String key) {
-        try {
-            Long cnt = redisTemplate.opsForValue().increment(key);
-            if (cnt != null && cnt == 1L) {
-                redisTemplate.expire(key, LOCK_DURATION);
-            }
-            return cnt == null ? 1 : cnt.intValue();
-        } catch (Exception ignored) {
-            return 1;
-        }
-    }
-
-    private void clearLoginFailCount(String key) {
-        try {
-            redisTemplate.delete(key);
+            String key = JwtAuthFilter.TOKEN_REVOKED_KEY_PREFIX + JsonUtil.sha256(token).substring(0, 24);
+            redisTemplate.opsForValue().set(key, "1", Duration.ofHours(72));
         } catch (Exception ignored) {}
     }
 
     @Transactional
     public AuthResponse register(RegisterRequest req) {
-        String role = req.getRole().trim().toUpperCase();
+        String role = req.getRole().trim().toUpperCase(Locale.ROOT);
         if (!"STUDENT".equals(role) && !"HR".equals(role)) {
             throw new BusinessException(400, "仅支持注册学生（STUDENT）或企业HR（HR）账号");
         }
@@ -127,25 +122,61 @@ public class AuthService {
                 : "");
         user.setStatus(1);
         sysUserMapper.insert(user);
-        return buildAuthResponse(user);
+        return buildAuthResponse(user, true);
     }
 
+    /**
+     * Verifies current session and returns user profile WITHOUT minting a new JWT on GET.
+     */
     public AuthResponse me(Long userId) {
         SysUser user = sysUserMapper.selectById(userId);
         if (user == null) {
-            throw new BusinessException(404, "用户不存在");
+            throw new BusinessException(401, "账号不存在，请重新登录");
         }
-        return buildAuthResponse(user);
+        if (user.getStatus() == null || user.getStatus() != 1) {
+            throw new BusinessException(401, "账号已被禁用，请联系管理员");
+        }
+        return buildAuthResponse(user, false);
     }
 
-    private AuthResponse buildAuthResponse(SysUser user) {
+    private int getLoginFailCount(String key) {
+        try {
+            String val = redisTemplate.opsForValue().get(key);
+            return val == null ? 0 : Integer.parseInt(val.trim());
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private int incrementLoginFailCount(String key) {
+        try {
+            Long cnt = redisTemplate.opsForValue().increment(key);
+            if (cnt != null && cnt == 1L) {
+                redisTemplate.expire(key, LOCK_DURATION);
+            }
+            return cnt == null ? 1 : cnt.intValue();
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
+    private void clearLoginFailCount(String key) {
+        try {
+            redisTemplate.delete(key);
+        } catch (Exception ignored) {}
+    }
+
+    private AuthResponse buildAuthResponse(SysUser user, boolean issueToken) {
         String companyName = null;
         if (user.getCompanyId() != null) {
             Company c = companyMapper.selectById(user.getCompanyId());
             if (c != null) companyName = c.getName();
         }
-        CurrentUser cu = new CurrentUser(user.getId(), user.getUsername(), user.getRole(), user.getCompanyId());
-        String token = jwtUtil.generateToken(cu);
+        String token = null;
+        if (issueToken) {
+            CurrentUser cu = new CurrentUser(user.getId(), user.getUsername(), user.getRole(), user.getCompanyId());
+            token = jwtUtil.generateToken(cu);
+        }
         return AuthResponse.builder()
                 .token(token)
                 .userId(user.getId())

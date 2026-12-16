@@ -64,5 +64,10 @@ class DocumentTextExtractorTest {
         MockMultipartFile noExt = new MockMultipartFile("file", "resume_no_ext", "application/pdf",
                 "%PDF-1.7\n".getBytes(StandardCharsets.US_ASCII));
         assertThrows(BusinessException.class, () -> extractor.detectAndValidateFileType(noExt));
+
+        MockMultipartFile webp = new MockMultipartFile("file", "resume.webp", "image/webp",
+                new byte[]{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P'});
+        BusinessException webpEx = assertThrows(BusinessException.class, () -> extractor.detectAndValidateFileType(webp));
+        assertTrue(webpEx.getMessage().contains("WebP"));
     }
 }

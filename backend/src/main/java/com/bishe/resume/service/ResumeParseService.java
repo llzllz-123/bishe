@@ -91,9 +91,19 @@ public class ResumeParseService {
         return toTaskView(task);
     }
 
+    private static final Set<String> IN_PROGRESS_STATUSES = Set.of("UPLOADED", "EXTRACTING", "OCR_RUNNING", "AI_PARSING");
+    private static final int MAX_RETRY_COUNT = 5;
+
     public Map<String, Object> retryTask(Long taskId, CurrentUser user) {
         ResumeParseTask task = loadOwnedTask(taskId, user);
-        task.setRetryCount((task.getRetryCount() == null ? 0 : task.getRetryCount()) + 1);
+        if (IN_PROGRESS_STATUSES.contains(task.getStatus())) {
+            throw new BusinessException(400, "任务正在解析中，请稍候查看进度");
+        }
+        int currentRetry = task.getRetryCount() == null ? 0 : task.getRetryCount();
+        if (currentRetry >= MAX_RETRY_COUNT) {
+            throw new BusinessException(400, "重试次数已达上限（" + MAX_RETRY_COUNT + "次），请重新上传简历文件");
+        }
+        task.setRetryCount(currentRetry + 1);
         task.setStatus("UPLOADED");
         task.setProgress(10);
         task.setErrorMessage("");
@@ -123,7 +133,21 @@ public class ResumeParseService {
 
     public void deleteTask(Long taskId, CurrentUser user) {
         ResumeParseTask task = loadOwnedTask(taskId, user);
+        String storedPath = task.getStoredPath();
+        boolean hasLinkedResume = task.getResumeId() != null;
         taskMapper.deleteById(task.getId());
+        // Clean up orphan file on disk safely within uploadDir
+        if (!hasLinkedResume && storedPath != null && !storedPath.isBlank()) {
+            try {
+                Path root = Paths.get(uploadDir).toAbsolutePath().normalize();
+                Path target = Paths.get(storedPath).toAbsolutePath().normalize();
+                if (target.startsWith(root)) {
+                    Files.deleteIfExists(target);
+                }
+            } catch (Exception e) {
+                log.warn("Failed to remove uploaded file for task {}: {}", taskId, e.getMessage());
+            }
+        }
     }
 
     public FilePreview loadFileForPreview(Long taskId, CurrentUser user) {

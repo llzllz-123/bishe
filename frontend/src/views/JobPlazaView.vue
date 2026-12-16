@@ -1,6 +1,6 @@
 <template>
   <div class="plaza-wrap">
-    <!-- 顶部 51job + BOSS直聘 融合搜索筛选区 -->
+    <!-- 顶部全行业搜索与多维筛选区 -->
     <section class="search-hero">
       <div class="hero-inner">
         <div class="search-bar-row">
@@ -11,6 +11,7 @@
             placeholder="搜索全行业职位、技能或关键词，如 Java、财务会计、小红书运营、临床CRA、嵌入式..."
             class="hero-input"
             @keyup.enter="loadJobs(1)"
+            @clear="loadJobs(1)"
           >
             <template #prefix><el-icon><Search /></el-icon></template>
           </el-input>
@@ -39,102 +40,152 @@
 
         <div class="hot-row">
           <span class="hot-label">热门搜索：</span>
-          <span
+          <button
             v-for="kw in hotKeywords"
             :key="kw"
+            type="button"
             class="hot-chip"
             @click="applyHot(kw)"
-          >{{ kw }}</span>
+          >{{ kw }}</button>
         </div>
 
         <div v-if="!auth.isLoggedIn" class="demo-entry-strip">
-          <span class="de-badge">快速演示体验</span>
-          <span class="de-desc">免注册一键切换三端角色体验完整 AI 流程：</span>
+          <span class="de-badge">快捷体验</span>
+          <span class="de-desc">免注册一键切换三端角色体验完整 AI 匹配流程：</span>
           <el-button size="small" type="primary" plain @click="quickDemoLogin('student1', '/recommendations')">
-            高校求职者 (student1)
+            求职学生 (student1)
           </el-button>
           <el-button size="small" type="success" plain @click="quickDemoLogin('hr_gz', '/hr-applications')">
-            企业招聘 HR (hr_gz)
+            企业 HR (hr_gz)
           </el-button>
           <el-button size="small" type="warning" plain @click="quickDemoLogin('admin', '/admin')">
-            平台管理员 (admin)
+            管理员 (admin)
           </el-button>
         </div>
 
         <div class="filter-panel">
           <div class="filter-line">
             <span class="f-key">行业大类</span>
-            <span
+            <button
+              type="button"
               class="f-opt"
               :class="{ active: filters.categoryGroup === '全部' }"
               @click="selectCategoryGroup('全部')"
-            >全行业 ({{ totalCatalogJobs }})</span>
-            <span
-              v-for="g in categoryTree"
+            >全行业 ({{ totalCatalogJobs }})</button>
+            <button
+              v-for="g in visibleCategories"
               :key="g.id"
+              type="button"
               class="f-opt"
               :class="{ active: filters.categoryGroup === g.name }"
               @click="selectCategoryGroup(g.name)"
-            >{{ g.name }}<small class="cnt-sup" v-if="g.jobCount">({{ g.jobCount }})</small></span>
+            >{{ g.name }}<small class="cnt-sup" v-if="g.jobCount">({{ g.jobCount }})</small></button>
+            <el-button
+              v-if="categoryTree.length > 6"
+              link
+              type="primary"
+              size="small"
+              @click="expandCategories = !expandCategories"
+            >
+              {{ expandCategories ? '收起行业 ▲' : `展开全部 ${categoryTree.length} 个行业 ▼` }}
+            </el-button>
           </div>
 
           <div class="filter-line sub-cat-line" v-if="activeSubCategories.length">
             <span class="f-key">细分职能</span>
-            <span
+            <button
+              type="button"
               class="f-opt"
               :class="{ active: filters.category === '全部' }"
               @click="selectFilter('category', '全部')"
-            >全部职能</span>
-            <span
+            >全部职能</button>
+            <button
               v-for="sub in activeSubCategories"
               :key="sub.id"
+              type="button"
               class="f-opt"
               :class="{ active: filters.category === sub.name }"
               @click="selectFilter('category', sub.name)"
-            >{{ sub.name }}<small class="cnt-sup" v-if="sub.jobCount">({{ sub.jobCount }})</small></span>
+            >{{ sub.name }}<small class="cnt-sup" v-if="sub.jobCount">({{ sub.jobCount }})</small></button>
           </div>
 
           <div class="filter-line">
             <span class="f-key">工作城市</span>
-            <span
+            <button
               v-for="c in cities"
               :key="c"
+              type="button"
               class="f-opt"
               :class="{ active: filters.city === c }"
               @click="selectFilter('city', c)"
-            >{{ c }}</span>
+            >{{ c }}</button>
           </div>
 
           <div class="filter-line">
             <span class="f-key">求职类型</span>
-            <span
+            <button
               v-for="t in jobTypes"
               :key="t.value"
+              type="button"
               class="f-opt"
               :class="{ active: filters.jobType === t.value }"
               @click="selectFilter('jobType', t.value)"
-            >{{ t.label }}</span>
+            >{{ t.label }}</button>
+
+            <span class="f-key f-key-inline">最低月薪</span>
+            <button
+              v-for="s in salaryOptions"
+              :key="s.value"
+              type="button"
+              class="f-opt"
+              :class="{ active: filters.salaryMin === s.value }"
+              @click="selectFilter('salaryMin', s.value)"
+            >{{ s.label }}</button>
           </div>
 
           <div class="filter-line">
-            <span class="f-key">岗位来源</span>
-            <span
+            <span class="f-key">学历门槛</span>
+            <button
+              v-for="d in degreeOptions"
+              :key="d.value"
+              type="button"
+              class="f-opt"
+              :class="{ active: filters.degreeLevel === d.value }"
+              @click="selectFilter('degreeLevel', d.value)"
+            >{{ d.label }}</button>
+
+            <span class="f-key f-key-inline">岗位来源</span>
+            <button
               v-for="src in sourceOptions"
               :key="src.value"
+              type="button"
               class="f-opt"
               :class="{ active: filters.sourcePlatform === src.value }"
               @click="selectFilter('sourcePlatform', src.value)"
-            >{{ src.label }}</span>
+            >{{ src.label }}</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 主体：BOSS直聘经典左列表 + 右详情分栏 -->
+    <!-- 主体：左列表 + 右详情分栏 -->
     <div class="page-container">
       <div class="result-bar">
-        <span>共找到 <strong>{{ total }}</strong> 个优质在招岗位</span>
-        <span class="hint-text">点击左侧职位卡片即可即时查看岗位要求与必需/加分技能拆解</span>
+        <div class="result-left">
+          <span>共找到 <strong>{{ total }}</strong> 个优质在招岗位</span>
+          <div v-if="activeFilterChips.length" class="active-chips">
+            <el-tag
+              v-for="chip in activeFilterChips"
+              :key="chip.key"
+              size="small"
+              closable
+              type="info"
+              @close="clearSingleFilter(chip.key)"
+            >{{ chip.label }}</el-tag>
+            <el-button link type="primary" size="small" @click="resetFilters">清空筛选</el-button>
+          </div>
+        </div>
+        <span class="hint-text">点击左侧职位卡片即时查看岗位要求与技能拆解</span>
       </div>
 
       <el-skeleton v-if="loading" :rows="8" animated />
@@ -151,7 +202,10 @@
             :key="item.job.id"
             class="job-card boss-card"
             :class="{ selected: activeJob?.job.id === item.job.id }"
+            tabindex="0"
+            role="button"
             @click="selectJob(item)"
+            @keyup.enter="selectJob(item)"
           >
             <div class="jc-head">
               <div class="jc-title">{{ item.job.title }}</div>
@@ -182,7 +236,7 @@
             <div class="jc-foot">
               <div class="company-brief">
                 <span class="co-avatar">{{ (item.company?.shortName || '企').slice(0, 1) }}</span>
-                <div>
+                <div style="min-width: 0">
                   <div class="co-name">{{ item.company?.name || '合作企业' }}</div>
                   <div class="co-sub">{{ item.company?.industry }} · {{ item.company?.companySize }}</div>
                 </div>
@@ -207,7 +261,7 @@
         <div class="job-detail-col" v-if="activeJob">
           <div class="detail-card boss-card">
             <div class="detail-header">
-              <div>
+              <div style="min-width: 0">
                 <div class="detail-badges">
                   <span class="tag-pill teal">{{ jobTypeText(activeJob.job.jobType) }}</span>
                   <span class="tag-pill" v-if="activeJob.job.categoryGroup">{{ activeJob.job.categoryGroup }}</span>
@@ -232,15 +286,29 @@
             </div>
 
             <div class="detail-actions">
+              <!-- 企业直招岗位支持站内一键投递；外部联网同步岗位引导前往原平台投递 -->
+              <template v-if="isExternalJob(activeJob)">
+                <el-button
+                  v-if="activeJob.job.sourceUrl"
+                  type="primary"
+                  tag="a"
+                  :href="activeJob.job.sourceUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  前往原平台投递 ↗
+                </el-button>
+              </template>
               <el-button
-                v-if="auth.role === 'STUDENT'"
+                v-else-if="auth.role === 'STUDENT'"
                 :type="activeJob.applied ? 'success' : 'primary'"
                 :disabled="activeJob.applied"
                 :loading="applying"
-                @click="applyJob(activeJob)"
+                @click="startApply(activeJob)"
               >
                 {{ activeJob.applied ? '✓ 已投递简历' : '一键投递简历' }}
               </el-button>
+
               <el-button
                 v-if="auth.role === 'STUDENT'"
                 :type="activeJob.favorited ? 'warning' : 'default'"
@@ -272,7 +340,7 @@
                 登录开启 AI 简历解析与匹配
               </el-button>
               <el-link
-                v-if="activeJob.job.sourceUrl"
+                v-if="!isExternalJob(activeJob) && activeJob.job.sourceUrl"
                 :href="activeJob.job.sourceUrl"
                 target="_blank"
                 type="primary"
@@ -286,7 +354,6 @@
 
             <el-divider />
 
-            <!-- 技能要求拆解：必需 vs 加分 -->
             <div class="detail-block">
               <h3 class="section-title">技能要求画像（已对齐标准技能词典）</h3>
               <div class="skill-group" v-if="activeJob.requiredSkills?.length">
@@ -323,7 +390,7 @@
 
             <div class="company-box" v-if="activeJob.company">
               <div class="cb-head">
-                <span class="co-avatar lg">{{ activeJob.company.shortName.slice(0, 1) }}</span>
+                <span class="co-avatar lg">{{ (activeJob.company.shortName || '企').slice(0, 1) }}</span>
                 <div>
                   <div class="cb-name">{{ activeJob.company.name }}</div>
                   <div class="cb-meta">
@@ -338,17 +405,46 @@
         </div>
       </div>
     </div>
+
+    <!-- 多简历投递选择弹窗 -->
+    <el-dialog v-model="applyDialogVisible" title="选择要投递的简历" width="min(460px, 92vw)">
+      <p style="margin: 0 0 12px; font-size: 13.5px; color: var(--text-secondary)">
+        目标岗位：<strong>{{ pendingApplyJob?.job?.title }}</strong>
+      </p>
+      <el-radio-group v-model="selectedApplyResumeId" style="display: flex; flex-direction: column; gap: 10px; align-items: stretch">
+        <el-radio
+          v-for="r in myResumes"
+          :key="r.id"
+          :value="r.id"
+          border
+          style="margin-right: 0; height: auto; padding: 10px 14px"
+        >
+          <div>
+            <strong>{{ r.title }}</strong>
+            <el-tag v-if="r.isDefault" size="small" type="success" style="margin-left: 6px">默认</el-tag>
+            <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px">
+              {{ r.expectedPosition || '未填期望岗位' }} · 完整度 {{ r.completenessScore || 0 }}%
+            </div>
+          </div>
+        </el-radio>
+      </el-radio-group>
+      <template #footer>
+        <el-button @click="applyDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="applying" @click="confirmApplyWithResume">确认投递</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '../api/request'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 
 const hotKeywords = ['Java', 'Spring AI', '财务会计', '小红书运营', '跨境电商', 'HRBP', '嵌入式', '临床CRA', '法务合规', '数据分析']
@@ -358,6 +454,19 @@ const jobTypes = [
   { label: '校园招聘', value: 'CAMPUS' },
   { label: '实习岗位', value: 'INTERN' },
   { label: '社会招聘', value: 'FULLTIME' }
+]
+const salaryOptions = [
+  { label: '不限', value: 0 },
+  { label: '8K+', value: 8 },
+  { label: '12K+', value: 12 },
+  { label: '18K+', value: 18 },
+  { label: '25K+', value: 25 }
+]
+const degreeOptions = [
+  { label: '不限学历', value: 0 },
+  { label: '大专及以下可投', value: 1 },
+  { label: '本科及以下可投', value: 2 },
+  { label: '硕士及以下可投', value: 3 }
 ]
 const sourceOptions = [
   { label: '全部来源', value: 'ALL' },
@@ -370,6 +479,7 @@ const sourceOptions = [
 
 const categoryTree = ref([])
 const totalCatalogJobs = ref(0)
+const expandCategories = ref(false)
 
 const filters = reactive({
   keyword: '',
@@ -378,8 +488,19 @@ const filters = reactive({
   categoryGroup: '全部',
   category: '全部',
   sourcePlatform: 'ALL',
+  salaryMin: 0,
+  degreeLevel: 0,
   page: 1,
   size: 12
+})
+
+const visibleCategories = computed(() => {
+  if (expandCategories.value || categoryTree.value.length <= 6) {
+    return categoryTree.value
+  }
+  const idx = categoryTree.value.findIndex((g) => g.name === filters.categoryGroup)
+  if (idx >= 6) return categoryTree.value
+  return categoryTree.value.slice(0, 6)
 })
 
 const activeSubCategories = computed(() => {
@@ -388,16 +509,42 @@ const activeSubCategories = computed(() => {
   return hit?.children || []
 })
 
+const activeFilterChips = computed(() => {
+  const chips = []
+  if (filters.keyword) chips.push({ key: 'keyword', label: `关键词：${filters.keyword}` })
+  if (filters.categoryGroup !== '全部') chips.push({ key: 'categoryGroup', label: `行业：${filters.categoryGroup}` })
+  if (filters.category !== '全部') chips.push({ key: 'category', label: `职能：${filters.category}` })
+  if (filters.city !== '全部') chips.push({ key: 'city', label: `城市：${filters.city}` })
+  if (filters.jobType !== 'ALL') chips.push({ key: 'jobType', label: `类型：${jobTypeText(filters.jobType)}` })
+  if (filters.salaryMin > 0) chips.push({ key: 'salaryMin', label: `月薪：${filters.salaryMin}K+` })
+  if (filters.degreeLevel > 0) {
+    const d = degreeOptions.find((x) => x.value === filters.degreeLevel)
+    chips.push({ key: 'degreeLevel', label: d ? d.label : '' })
+  }
+  if (filters.sourcePlatform !== 'ALL') chips.push({ key: 'sourcePlatform', label: `来源：${filters.sourcePlatform}` })
+  return chips
+})
+
 const loading = ref(false)
 const applying = ref(false)
 const jobs = ref([])
 const total = ref(0)
 const activeJob = ref(null)
+const viewedJobIds = new Set()
+
+const myResumes = ref([])
+const applyDialogVisible = ref(false)
+const pendingApplyJob = ref(null)
+const selectedApplyResumeId = ref(null)
 
 function jobTypeText(t) {
   if (t === 'CAMPUS') return '校招'
   if (t === 'INTERN') return '实习'
   return '社招'
+}
+
+function isExternalJob(item) {
+  return item?.job?.sourcePlatform && item.job.sourcePlatform !== 'LOCAL'
 }
 
 async function loadCategories() {
@@ -412,11 +559,42 @@ function selectCategoryGroup(groupName) {
   loadJobs(1)
 }
 
+function syncQueryToUrl() {
+  const q = {}
+  if (filters.keyword) q.keyword = filters.keyword
+  if (filters.city !== '全部') q.city = filters.city
+  if (filters.jobType !== 'ALL') q.jobType = filters.jobType
+  if (filters.categoryGroup !== '全部') q.categoryGroup = filters.categoryGroup
+  if (filters.category !== '全部') q.category = filters.category
+  if (filters.sourcePlatform !== 'ALL') q.sourcePlatform = filters.sourcePlatform
+  if (filters.salaryMin > 0) q.salaryMin = String(filters.salaryMin)
+  if (filters.degreeLevel > 0) q.degreeLevel = String(filters.degreeLevel)
+  if (filters.page > 1) q.page = String(filters.page)
+  router.replace({ query: q }).catch(() => {})
+}
+
+function restoreFiltersFromUrl() {
+  const q = route.query
+  if (q.keyword) filters.keyword = String(q.keyword)
+  if (q.city) filters.city = String(q.city)
+  if (q.jobType) filters.jobType = String(q.jobType)
+  if (q.categoryGroup) filters.categoryGroup = String(q.categoryGroup)
+  if (q.category) filters.category = String(q.category)
+  if (q.sourcePlatform) filters.sourcePlatform = String(q.sourcePlatform)
+  if (q.salaryMin) filters.salaryMin = Number(q.salaryMin) || 0
+  if (q.degreeLevel) filters.degreeLevel = Number(q.degreeLevel) || 0
+  if (q.page) filters.page = Math.max(1, Number(q.page) || 1)
+}
+
 async function loadJobs(page = 1) {
   filters.page = page
+  syncQueryToUrl()
   loading.value = true
   try {
-    const data = await http.get('/jobs', { params: filters })
+    const params = { ...filters }
+    if (!params.salaryMin) delete params.salaryMin
+    if (!params.degreeLevel) delete params.degreeLevel
+    const data = await http.get('/jobs', { params })
     jobs.value = data.records || []
     total.value = data.total || 0
     activeJob.value = jobs.value.length > 0 ? jobs.value[0] : null
@@ -425,8 +603,20 @@ async function loadJobs(page = 1) {
   }
 }
 
-function selectJob(item) {
+async function selectJob(item) {
   activeJob.value = item
+  const jid = item?.job?.id
+  if (jid && !viewedJobIds.has(jid)) {
+    viewedJobIds.add(jid)
+    try {
+      const fresh = await http.get(`/jobs/${jid}`, { silentError: true })
+      if (fresh && activeJob.value?.job?.id === jid) {
+        activeJob.value = fresh
+      }
+    } catch {
+      // Non-fatal; keep list detail
+    }
+  }
 }
 
 function applyHot(kw) {
@@ -436,12 +626,26 @@ function applyHot(kw) {
 
 async function quickDemoLogin(username, targetPath) {
   await auth.login({ username, password: '123456' })
-  ElMessage.success(`已切换为演示账号：${username}`)
+  ElMessage.success(`已切换为体验账号：${username}`)
   router.push(targetPath || '/')
 }
 
 function selectFilter(field, val) {
   filters[field] = val
+  loadJobs(1)
+}
+
+function clearSingleFilter(key) {
+  if (key === 'keyword') filters.keyword = ''
+  else if (key === 'categoryGroup') {
+    filters.categoryGroup = '全部'
+    filters.category = '全部'
+  } else if (key === 'category') filters.category = '全部'
+  else if (key === 'city') filters.city = '全部'
+  else if (key === 'jobType') filters.jobType = 'ALL'
+  else if (key === 'salaryMin') filters.salaryMin = 0
+  else if (key === 'degreeLevel') filters.degreeLevel = 0
+  else if (key === 'sourcePlatform') filters.sourcePlatform = 'ALL'
   loadJobs(1)
 }
 
@@ -452,6 +656,8 @@ function resetFilters() {
   filters.categoryGroup = '全部'
   filters.category = '全部'
   filters.sourcePlatform = 'ALL'
+  filters.salaryMin = 0
+  filters.degreeLevel = 0
   loadJobs(1)
 }
 
@@ -461,11 +667,39 @@ async function toggleFavorite(item) {
   ElMessage.success(res.active ? '已收藏该岗位' : '已取消收藏')
 }
 
-async function applyJob(item) {
+async function startApply(item) {
+  if (myResumes.value.length === 0) {
+    try {
+      myResumes.value = (await http.get('/resumes/mine', { silentError: true })) || []
+    } catch {
+      myResumes.value = []
+    }
+  }
+  if (myResumes.value.length > 1) {
+    pendingApplyJob.value = item
+    const def = myResumes.value.find((r) => r.isDefault) || myResumes.value[0]
+    selectedApplyResumeId.value = def?.id || null
+    applyDialogVisible.value = true
+    return
+  }
+  await applyJob(item, myResumes.value[0]?.id || null)
+}
+
+async function confirmApplyWithResume() {
+  if (!pendingApplyJob.value) return
+  await applyJob(pendingApplyJob.value, selectedApplyResumeId.value)
+  applyDialogVisible.value = false
+}
+
+async function applyJob(item, resumeId = null) {
   applying.value = true
   try {
-    const res = await http.post('/applications', { jobId: item.job.id })
+    const payload = { jobId: item.job.id }
+    if (resumeId) payload.resumeId = resumeId
+    const res = await http.post('/applications', payload)
     item.applied = true
+    const idx = jobs.value.findIndex((x) => x.job.id === item.job.id)
+    if (idx >= 0) jobs.value[idx].applied = true
     ElMessage.success(`投递成功！匹配快照 ${Number(res.matchScoreSnapshot || 0).toFixed(1)} 分，可在「投递与收藏」查看进度`)
   } finally {
     applying.value = false
@@ -473,7 +707,8 @@ async function applyJob(item) {
 }
 
 onMounted(async () => {
-  await Promise.all([loadCategories(), loadJobs(1)])
+  restoreFiltersFromUrl()
+  await Promise.all([loadCategories(), loadJobs(filters.page)])
 })
 </script>
 
@@ -481,7 +716,7 @@ onMounted(async () => {
 .search-hero {
   background: linear-gradient(180deg, #dff7f6 0%, #f4f6f9 100%);
   border-bottom: 1px solid var(--border-light);
-  padding: 24px 0 18px;
+  padding: 20px 0 16px;
 }
 .hero-inner {
   max-width: 1280px;
@@ -490,11 +725,13 @@ onMounted(async () => {
 }
 .search-bar-row {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   align-items: center;
+  flex-wrap: wrap;
 }
 .hero-input {
   flex: 1;
+  min-width: 240px;
 }
 .hero-input :deep(.el-input__wrapper) {
   border-radius: 10px;
@@ -502,7 +739,7 @@ onMounted(async () => {
 }
 .hero-search-btn {
   border-radius: 10px;
-  padding: 0 28px;
+  padding: 0 24px;
   font-weight: 600;
 }
 .hero-cta-btn {
@@ -523,7 +760,7 @@ onMounted(async () => {
   margin-top: 10px;
   padding: 8px 14px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.9);
   border: 1px solid #ccebeb;
   display: flex;
   flex-wrap: wrap;
@@ -546,12 +783,13 @@ onMounted(async () => {
   color: var(--text-muted);
 }
 .hot-chip {
-  padding: 2px 10px;
+  padding: 3px 10px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.88);
   color: var(--text-secondary);
   cursor: pointer;
   border: 1px solid #e1ecec;
+  font-size: 12.5px;
   transition: all 0.15s;
 }
 .hot-chip:hover {
@@ -559,10 +797,10 @@ onMounted(async () => {
   color: var(--brand-primary-dark);
 }
 .filter-panel {
-  margin-top: 16px;
+  margin-top: 14px;
   background: #fff;
   border-radius: 12px;
-  padding: 12px 18px;
+  padding: 12px 16px;
   border: 1px solid var(--border-light);
   display: flex;
   flex-direction: column;
@@ -572,23 +810,31 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   font-size: 13px;
 }
 .f-key {
   width: 68px;
   color: var(--text-muted);
   font-weight: 500;
+  flex-shrink: 0;
+}
+.f-key-inline {
+  margin-left: 12px;
 }
 .f-opt {
-  padding: 4px 12px;
+  padding: 4px 10px;
   border-radius: 6px;
+  border: none;
+  background: transparent;
   cursor: pointer;
   color: var(--text-secondary);
+  font-size: 13px;
   transition: all 0.15s;
 }
 .f-opt:hover {
   color: var(--brand-primary-dark);
+  background: #f5fbfb;
 }
 .f-opt.active {
   background: var(--brand-primary-soft);
@@ -615,9 +861,23 @@ onMounted(async () => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-bottom: 14px;
   font-size: 13.5px;
   color: var(--text-secondary);
+}
+.result-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.active-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .hint-text {
   color: var(--text-muted);
@@ -633,6 +893,7 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 .job-card {
   padding: 16px 18px;
@@ -654,6 +915,7 @@ onMounted(async () => {
   font-weight: 600;
   color: var(--text-main);
   line-height: 1.35;
+  word-break: break-word;
 }
 .jc-salary {
   font-size: 17px;
@@ -680,7 +942,7 @@ onMounted(async () => {
   padding: 2px 8px;
   border-radius: 4px;
   background: #f0f9f9;
-  color: #008a8a;
+  color: #007d7d;
   border: 1px solid #d5f0ef;
 }
 .jc-foot {
@@ -696,6 +958,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .co-avatar {
   width: 30px;
@@ -719,15 +982,22 @@ onMounted(async () => {
   font-size: 13px;
   font-weight: 600;
   color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .co-sub {
   font-size: 11.5px;
   color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .hr-brief {
   font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .pager-wrap {
   display: flex;
@@ -737,6 +1007,7 @@ onMounted(async () => {
 .job-detail-col {
   position: sticky;
   top: 72px;
+  min-width: 0;
 }
 .detail-card {
   padding: 24px 28px;
@@ -751,6 +1022,7 @@ onMounted(async () => {
 }
 .detail-badges {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 8px;
 }
@@ -758,10 +1030,12 @@ onMounted(async () => {
   margin: 0;
   font-size: 22px;
   color: var(--text-main);
+  word-break: break-word;
 }
 .detail-meta-row {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 14px;
   margin-top: 10px;
   font-size: 13.5px;
   color: var(--text-secondary);
@@ -787,6 +1061,8 @@ onMounted(async () => {
 .detail-actions {
   margin-top: 16px;
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
 }
 .welfare-strip {
@@ -816,6 +1092,7 @@ onMounted(async () => {
 .jd-pre {
   margin: 0;
   white-space: pre-wrap;
+  word-break: break-word;
   font-family: inherit;
   font-size: 14px;
   line-height: 1.8;
@@ -857,6 +1134,31 @@ onMounted(async () => {
   }
   .job-detail-col {
     position: static;
+  }
+  .detail-card {
+    max-height: none;
+    padding: 18px 16px;
+  }
+}
+@media (max-width: 640px) {
+  .hero-inner {
+    padding: 0 12px;
+  }
+  .f-key-inline {
+    margin-left: 0;
+  }
+  .detail-header {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .detail-salary-box {
+    text-align: left;
+  }
+  .detail-title {
+    font-size: 18px;
+  }
+  .big-salary {
+    font-size: 22px;
   }
 }
 </style>

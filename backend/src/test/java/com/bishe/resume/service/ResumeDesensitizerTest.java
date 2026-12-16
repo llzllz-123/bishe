@@ -57,4 +57,18 @@ class ResumeDesensitizerTest {
         String clean = "熟悉 Spring Boot、MySQL、Redis 与 Vue 3 开发";
         assertEquals(clean, desensitizer.desensitize(clean).getDesensitizedText());
     }
+
+    @Test
+    @DisplayName("UT-DESENS-04: 微信号与 QQ 号同样本地脱敏并可精确回填")
+    void shouldDesensitizeWechatAndQq() {
+        String raw = "联系方式：微信号：chen_dev99，QQ: 987654321";
+        ResumeDesensitizer.DesensitizeResult res = desensitizer.desensitize(raw);
+        String out = res.getDesensitizedText();
+
+        assertFalse(out.contains("chen_dev99"));
+        assertFalse(out.contains("987654321"));
+        assertTrue(out.contains("[WECHAT_1]"));
+        assertTrue(out.contains("[QQ_1]"));
+        assertEquals(raw, desensitizer.restoreText(out, res.getPlaceholderMap()));
+    }
 }

@@ -12,22 +12,28 @@ import com.bishe.resume.entity.Company;
 import com.bishe.resume.entity.Job;
 import com.bishe.resume.entity.JobApplication;
 import com.bishe.resume.entity.JobSkill;
+import com.bishe.resume.entity.Resume;
 import com.bishe.resume.entity.SysUser;
 import com.bishe.resume.entity.UserJobBehavior;
 import com.bishe.resume.mapper.CompanyMapper;
 import com.bishe.resume.mapper.JobApplicationMapper;
 import com.bishe.resume.mapper.JobMapper;
 import com.bishe.resume.mapper.JobSkillMapper;
+import com.bishe.resume.mapper.ResumeMapper;
 import com.bishe.resume.mapper.SysUserMapper;
 import com.bishe.resume.mapper.UserJobBehaviorMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class JobService {
@@ -37,6 +43,7 @@ public class JobService {
     private final SysUserMapper sysUserMapper;
     private final UserJobBehaviorMapper behaviorMapper;
     private final JobApplicationMapper jobApplicationMapper;
+    private final ResumeMapper resumeMapper;
     private final SkillNormalizationService skillNormalizationService;
     private final JobProfileService jobProfileService;
     private final AiGatewayService aiGatewayService;
@@ -115,10 +122,22 @@ public class JobService {
         if (job == null) {
             throw new BusinessException(404, "岗位不存在");
         }
-        job.setViewCount((job.getViewCount() == null ? 0 : job.getViewCount()) + 1);
-        jobMapper.updateById(job);
-        if (currentUser != null && "STUDENT".equals(currentUser.getRole())) {
-            recordBehavior(currentUser.getUserId(), jobId, "VIEW");
+        boolean published = "PUBLISHED".equals(job.getStatus());
+        if (!published) {
+            boolean allowed = currentUser != null && (
+                    "ADMIN".equals(currentUser.getRole())
+                            || Objects.equals(job.getHrUserId(), currentUser.getUserId())
+            );
+            if (!allowed) {
+                throw new BusinessException(404, "岗位不存在或暂未发布");
+            }
+        }
+        if (published) {
+            jobMapper.incrementViewCount(jobId);
+            job.setViewCount((job.getViewCount() == null ? 0 : job.getViewCount()) + 1);
+            if (currentUser != null && "STUDENT".equals(currentUser.getRole())) {
+                recordBehavior(currentUser.getUserId(), jobId, "VIEW");
+            }
         }
         return enrichJobs(List.of(job), currentUser).get(0);
     }
@@ -161,12 +180,18 @@ public class JobService {
             job.setSourceUrl("");
             job.setViewCount(0);
             job.setApplyCount(0);
-            job.setPublishedAt(LocalDateTime.now());
+            if ("ADMIN".equals(hr.getRole())) {
+                job.setPublishedAt(LocalDateTime.now());
+            }
         } else {
             job = jobMapper.selectById(id);
             if (job == null) throw new BusinessException(404, "岗位不存在");
             if (!"ADMIN".equals(hr.getRole()) && !Objects.equals(job.getHrUserId(), hr.getUserId())) {
                 throw new BusinessException(403, "无权修改其他HR发布的岗位");
+            }
+            if (!"ADMIN".equals(hr.getRole()) && "REJECTED".equals(job.getStatus())) {
+                job.setStatus("PENDING_REVIEW");
+                job.setRejectReason("");
             }
         }
 
@@ -228,25 +253,61 @@ public class JobService {
             insertJobSkills(job.getId(), prefSkills, "PREFERRED", seen);
         }
 
-        // Refresh job profile hash, semantic tags, bge-m3 vector and evict match caches
-        jobProfileService.rebuildJobEmbedding(job.getId());
-        Job refreshed = jobMapper.selectById(job.getId());
+        // Run external Ollama embedding rebuild AFTER DB transaction commits so DB connections are never held during HTTP calls
+        final Long savedJobId = job.getId();
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        jobProfileService.rebuildJobEmbedding(savedJobId);
+                    } catch (Exception e) {
+                        log.warn("Post-commit rebuildJobEmbedding failed for job {}: {}", savedJobId, e.getMessage());
+                        jobProfileService.evictAllMatchCaches();
+                    }
+                }
+            });
+        } else {
+            jobProfileService.rebuildJobEmbedding(savedJobId);
+        }
+        Job refreshed = jobMapper.selectById(savedJobId);
         return enrichJobs(List.of(refreshed != null ? refreshed : job), hr).get(0);
     }
 
     public void updateJobStatus(Long jobId, String status, CurrentUser hr) {
         Job job = jobMapper.selectById(jobId);
         if (job == null) throw new BusinessException(404, "岗位不存在");
-        if (!"ADMIN".equals(hr.getRole()) && !Objects.equals(job.getHrUserId(), hr.getUserId())) {
+        boolean isAdmin = "ADMIN".equals(hr.getRole());
+        if (!isAdmin && !Objects.equals(job.getHrUserId(), hr.getUserId())) {
             throw new BusinessException(403, "无权操作该岗位");
+        }
+        if (status == null || status.isBlank()) {
+            throw new BusinessException(400, "状态不能为空");
         }
         String target = status.trim().toUpperCase(Locale.ROOT);
         if (!List.of("PUBLISHED", "OFFLINE", "PENDING_REVIEW").contains(target)) {
             throw new BusinessException(400, "非法状态");
         }
+        String current = job.getStatus() == null ? "" : job.getStatus().toUpperCase(Locale.ROOT);
+        if (!isAdmin) {
+            if ("PUBLISHED".equals(target)) {
+                if ("PENDING_REVIEW".equals(current) || "REJECTED".equals(current)) {
+                    throw new BusinessException(403, "岗位尚未通过平台审核，无法直接上架");
+                }
+                if ("OFFLINE".equals(current)
+                        && (job.getPublishedAt() == null
+                        || (job.getRejectReason() != null && !job.getRejectReason().isBlank()))) {
+                    throw new BusinessException(403, "该岗位尚未通过平台审核，请重新提交审核");
+                }
+            }
+            if ("PENDING_REVIEW".equals(target)) {
+                job.setRejectReason("");
+            }
+        }
         job.setStatus(target);
         if ("PUBLISHED".equals(target)) {
             job.setPublishedAt(LocalDateTime.now());
+            job.setRejectReason("");
         }
         jobMapper.updateById(job);
         jobProfileService.evictAllMatchCaches();
@@ -264,7 +325,7 @@ public class JobService {
         UserJobBehavior existing = behaviorMapper.selectOne(qw);
         if (existing != null) {
             behaviorMapper.deleteById(existing.getId());
-            if ("DISLIKE".equals(act)) jobProfileService.evictAllMatchCaches();
+            if ("DISLIKE".equals(act)) evictUserResumeCaches(userId);
             return false;
         }
         UserJobBehavior b = new UserJobBehavior();
@@ -272,8 +333,28 @@ public class JobService {
         b.setJobId(jobId);
         b.setAction(act);
         behaviorMapper.insert(b);
-        if ("DISLIKE".equals(act)) jobProfileService.evictAllMatchCaches();
+        if ("DISLIKE".equals(act)) evictUserResumeCaches(userId);
         return true;
+    }
+
+    private void evictUserResumeCaches(Long userId) {
+        List<Resume> resumes = resumeMapper.selectList(new LambdaQueryWrapper<Resume>()
+                .select(Resume::getId)
+                .eq(Resume::getUserId, userId));
+        for (Resume r : resumes) {
+            jobProfileService.evictResumeMatchCaches(r.getId());
+        }
+    }
+
+    public List<JobDetailVO> listDislikedJobs(CurrentUser user) {
+        List<UserJobBehavior> behaviors = behaviorMapper.selectList(new LambdaQueryWrapper<UserJobBehavior>()
+                .eq(UserJobBehavior::getUserId, user.getUserId())
+                .eq(UserJobBehavior::getAction, "DISLIKE")
+                .orderByDesc(UserJobBehavior::getCreatedAt));
+        if (behaviors.isEmpty()) return Collections.emptyList();
+        List<Long> ids = behaviors.stream().map(UserJobBehavior::getJobId).distinct().toList();
+        List<Job> jobs = jobMapper.selectBatchIds(ids);
+        return enrichJobs(jobs, user);
     }
 
     public void recordBehavior(Long userId, Long jobId, String action) {

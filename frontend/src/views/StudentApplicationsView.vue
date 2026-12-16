@@ -141,7 +141,7 @@
     </div>
 
     <!-- 申请改期弹窗 -->
-    <el-dialog v-model="rescheduleDialog" title="申请调整面试时间" width="440px">
+    <el-dialog v-model="rescheduleDialog" title="申请调整面试时间" width="min(440px, 92vw)">
       <el-input
         v-model="rescheduleNote"
         type="textarea"
@@ -161,6 +161,7 @@ import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import http from '../api/request'
+import { formatAppStatus, appStatusTagType } from '../constants/enums'
 
 const router = useRouter()
 const activeTab = ref('apps')
@@ -174,23 +175,11 @@ const rescheduleTarget = ref(null)
 const rescheduleNote = ref('')
 
 function statusLabel(st) {
-  return {
-    PENDING: '待筛选',
-    SCREENED: '初筛通过',
-    INTERVIEW: '邀请面试',
-    OFFER: '已录用 Offer',
-    REJECTED: '暂不合适'
-  }[st] || st
+  return formatAppStatus(st)
 }
 
 function statusType(st) {
-  return {
-    PENDING: 'info',
-    SCREENED: 'primary',
-    INTERVIEW: 'warning',
-    OFFER: 'success',
-    REJECTED: 'danger'
-  }[st] || 'info'
+  return appStatusTagType(st)
 }
 
 async function loadData() {
@@ -345,7 +334,7 @@ onMounted(loadData)
 }
 .fav-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 14px;
 }
 .fav-card {

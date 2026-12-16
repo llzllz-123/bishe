@@ -249,7 +249,7 @@
     </div>
 
     <!-- 候选人完整画像 & 六维匹配分析抽屉 -->
-    <el-drawer v-model="drawerVisible" title="候选人人才画像与匹配诊断" size="680px">
+    <el-drawer v-model="drawerVisible" title="候选人人才画像与匹配诊断" size="min(680px, 94vw)">
       <el-skeleton v-if="drawerLoading" :rows="8" animated />
       <template v-else-if="drawerProfile">
         <div class="dp-hero">
@@ -333,10 +333,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, nextTick, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import * as echarts from 'echarts'
+import { useEChart } from '../composables/useEChart'
 import http from '../api/request'
 
 const route = useRoute()
@@ -383,7 +383,8 @@ const drawerProfile = ref(null)
 const drawerMatch = ref(null)
 const drawerJobId = ref(null)
 const drawerRadarRef = ref(null)
-let drawerRadarChart = null
+const drawerRadarChart = useEChart(drawerRadarRef)
+const searchLoaded = ref(false)
 
 async function init() {
   let myJobs = await http.get('/jobs/mine')
@@ -400,11 +401,10 @@ async function init() {
     rankJobId.value = hit ? hit.job.id : hrJobs.value[0].job.id
     await loadJobCandidates()
   }
-  await runTalentSearch()
 }
 
 function onTabChange(tab) {
-  if (tab === 'search' && searchResult.items.length === 0) {
+  if (tab === 'search' && !searchLoaded.value) {
     runTalentSearch()
   }
 }
@@ -454,6 +454,7 @@ async function runTalentSearch() {
     searchResult.normalizedSkills = res.normalizedSkills || []
     searchResult.semanticSearchUsed = !!res.semanticSearchUsed
     searchResult.elapsedMs = res.elapsedMs || 0
+    searchLoaded.value = true
   } finally {
     searchLoading.value = false
   }
@@ -512,8 +513,6 @@ async function explainDrawerCandidate() {
 
 function renderDrawerRadar() {
   if (!drawerMatch.value || !drawerRadarRef.value) return
-  drawerRadarChart?.dispose()
-  drawerRadarChart = echarts.init(drawerRadarRef.value)
   const dims = drawerMatch.value.dimensions || []
   drawerRadarChart.setOption({
     radar: {
@@ -541,9 +540,6 @@ function renderDrawerRadar() {
 }
 
 onMounted(init)
-onUnmounted(() => {
-  drawerRadarChart?.dispose()
-})
 </script>
 
 <style scoped>
@@ -737,7 +733,7 @@ onUnmounted(() => {
 }
 .pool-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 14px;
 }
 .pool-card {
@@ -901,5 +897,26 @@ onUnmounted(() => {
   margin-top: 4px;
   color: #d97706;
   font-size: 12.5px;
+}
+@media (max-width: 768px) {
+  .hc-head {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .cand-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .cr-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .dmb-radar-grid {
+    grid-template-columns: 1fr;
+  }
+  .rt-left :deep(.el-select),
+  .sp-row :deep(.el-select) {
+    width: 100% !important;
+  }
 }
 </style>

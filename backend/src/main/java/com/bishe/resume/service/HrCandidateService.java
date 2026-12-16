@@ -73,33 +73,55 @@ public class HrCandidateService {
                 .eq(Resume::getIsPublic, 1)
                 .orderByDesc(Resume::getUpdatedAt));
 
-        if (!mockFailure) {
-            for (Resume r : publicResumes) {
-                if (r.getContentHash() == null || r.getContentHash().isBlank()
-                        || r.getEmbeddingJson() == null || r.getEmbeddingJson().length() < 20) {
-                    talentProfileService.rebuildProfileEmbeddingAndCache(r.getId());
-                }
-            }
-            // Reload updated embeddings
-            if (!publicResumes.isEmpty()) {
-                publicResumes = resumeMapper.selectBatchIds(
-                        publicResumes.stream().map(Resume::getId).toList());
-            }
+        MatchEngineService.WeightConfig weights = matchEngineService.loadNormalizedWeights();
+
+        if (publicResumes.isEmpty()) {
+            JobDetailVO jobDetail = jobService.enrichJobs(List.of(job), hr).get(0);
+            Map<String, Object> emptyResp = new LinkedHashMap<>();
+            emptyResp.put("jobDetail", jobDetail);
+            emptyResp.put("weights", weights.toMap());
+            emptyResp.put("totalPublicResumes", 0);
+            emptyResp.put("matchedCount", 0);
+            emptyResp.put("degraded", mockFailure);
+            emptyResp.put("degradedReason", mockFailure ? "系统处于 AI 故障降级模式：语义维度已切换为规则与词典评分" : "");
+            emptyResp.put("elapsedMs", System.currentTimeMillis() - start);
+            emptyResp.put("items", List.of());
+            return emptyResp;
         }
 
-        MatchEngineService.WeightConfig weights = matchEngineService.loadNormalizedWeights();
+        // Batch-load all 4 child tables in 4 IN queries instead of 4*N N+1 queries
+        Set<Long> rids = publicResumes.stream().map(Resume::getId).collect(Collectors.toSet());
+        Map<Long, List<ResumeEducation>> eduMap = educationMapper.selectList(
+                new LambdaQueryWrapper<ResumeEducation>().in(ResumeEducation::getResumeId, rids)
+        ).stream().collect(Collectors.groupingBy(ResumeEducation::getResumeId));
+        Map<Long, List<ResumeExperience>> expMap = experienceMapper.selectList(
+                new LambdaQueryWrapper<ResumeExperience>().in(ResumeExperience::getResumeId, rids)
+        ).stream().collect(Collectors.groupingBy(ResumeExperience::getResumeId));
+        Map<Long, List<ResumeProject>> projMap = projectMapper.selectList(
+                new LambdaQueryWrapper<ResumeProject>().in(ResumeProject::getResumeId, rids)
+        ).stream().collect(Collectors.groupingBy(ResumeProject::getResumeId));
+        Map<Long, List<ResumeSkill>> skillMap = resumeSkillMapper.selectList(
+                new LambdaQueryWrapper<ResumeSkill>().in(ResumeSkill::getResumeId, rids)
+        ).stream().collect(Collectors.groupingBy(ResumeSkill::getResumeId));
 
         Map<Long, MatchResult> existingByResume = matchResultMapper.selectList(
                 new LambdaQueryWrapper<MatchResult>().eq(MatchResult::getJobId, jobId)
         ).stream().collect(Collectors.toMap(MatchResult::getResumeId, m -> m, (a, b) -> a));
 
+        float[] preParsedJobVec = mockFailure ? null : JobProfileService.parseVector(job.getEmbeddingJson());
         boolean anyDegraded = mockFailure;
         List<HrCandidateItemVO> candidates = new ArrayList<>();
 
         for (Resume r : publicResumes) {
-            MatchEngineService.ResumeBundle bundle = matchEngineService.loadResumeBundle(r);
+            MatchEngineService.ResumeBundle bundle = matchEngineService.buildResumeBundle(
+                    r,
+                    eduMap.getOrDefault(r.getId(), List.of()),
+                    expMap.getOrDefault(r.getId(), List.of()),
+                    projMap.getOrDefault(r.getId(), List.of()),
+                    skillMap.getOrDefault(r.getId(), List.of())
+            );
             MatchItemVO match = matchEngineService.computePairMatch(
-                    bundle, job, jSkills, weights, mockFailure, existingByResume.get(r.getId()));
+                    bundle, job, jSkills, preParsedJobVec, weights, mockFailure, existingByResume.get(r.getId()));
             if (match.isDegraded()) anyDegraded = true;
             if (onlyQualified && !match.isQualified()) continue;
             if (minScore != null && match.getTotalScore() < minScore) continue;
@@ -142,16 +164,54 @@ public class HrCandidateService {
             String city,
             Integer maxSalary,
             String jobType,
-            String sortBy) {
+            String sortBy,
+            Integer page,
+            Integer size) {
         long start = System.currentTimeMillis();
+        int pageNum = (page == null || page < 1) ? 1 : page;
+        int pageSize = (size == null || size < 1 || size > 100) ? 50 : size;
 
-        List<Resume> publicResumes = resumeMapper.selectList(new LambdaQueryWrapper<Resume>()
-                .eq(Resume::getIsPublic, 1)
-                .orderByDesc(Resume::getUpdatedAt));
+        String filterCity = cleanCity(city);
+        String filterJobType = (jobType == null || jobType.isBlank() || "ALL".equalsIgnoreCase(jobType))
+                ? "" : jobType.trim().toUpperCase(Locale.ROOT);
+
+        // Push scalar filters down to SQL before batch-loading child records
+        LambdaQueryWrapper<Resume> qw = new LambdaQueryWrapper<Resume>()
+                .eq(Resume::getIsPublic, 1);
+        if (minDegreeLevel != null && minDegreeLevel > 0) {
+            qw.ge(Resume::getHighestDegreeLevel, minDegreeLevel);
+        }
+        if (minExpYears != null && minExpYears > 0) {
+            qw.ge(Resume::getTotalExpYears, minExpYears - 0.01);
+        }
+        if (maxExpYears != null && maxExpYears > 0) {
+            qw.le(Resume::getTotalExpYears, maxExpYears + 0.01);
+        }
+        if (!filterCity.isEmpty()) {
+            qw.and(w -> w.like(Resume::getExpectedCity, filterCity)
+                    .or().like(Resume::getCurrentCity, filterCity));
+        }
+        if (maxSalary != null && maxSalary > 0) {
+            qw.and(w -> w.isNull(Resume::getExpectedSalaryMin)
+                    .or().le(Resume::getExpectedSalaryMin, maxSalary));
+        }
+        if (!filterJobType.isEmpty()) {
+            qw.eq(Resume::getJobType, filterJobType);
+        }
+        qw.orderByDesc(Resume::getUpdatedAt);
+
+        List<Resume> publicResumes = resumeMapper.selectList(qw);
 
         if (publicResumes.isEmpty()) {
-            return Map.of("total", 0, "items", List.of(), "normalizedSkills", List.of(),
-                    "semanticSearchUsed", false, "elapsedMs", System.currentTimeMillis() - start);
+            Map<String, Object> empty = new LinkedHashMap<>();
+            empty.put("total", 0);
+            empty.put("page", pageNum);
+            empty.put("size", pageSize);
+            empty.put("items", List.of());
+            empty.put("normalizedSkills", List.of());
+            empty.put("semanticSearchUsed", false);
+            empty.put("elapsedMs", System.currentTimeMillis() - start);
+            return empty;
         }
 
         Set<Long> rids = publicResumes.stream().map(Resume::getId).collect(Collectors.toSet());
@@ -182,9 +242,6 @@ public class HrCandidateService {
         }
         boolean requireAllSkills = "ALL".equalsIgnoreCase(skillMatchMode);
         String kw = keyword == null ? "" : keyword.trim().toLowerCase(Locale.ROOT);
-        String filterCity = cleanCity(city);
-        String filterJobType = (jobType == null || jobType.isBlank() || "ALL".equalsIgnoreCase(jobType))
-                ? "" : jobType.trim().toUpperCase(Locale.ROOT);
 
         // Optional semantic vector query if keyword is given and AI is healthy
         float[] queryVec = null;
@@ -293,12 +350,20 @@ public class HrCandidateService {
             default -> matched.sort(Comparator.comparingDouble(ScoredCandidate::relevance).reversed());
         }
 
+        int total = matched.size();
+        int fromIdx = Math.min((pageNum - 1) * pageSize, total);
+        int toIdx = Math.min(fromIdx + pageSize, total);
+        List<HrCandidateItemVO> pagedItems = matched.subList(fromIdx, toIdx).stream()
+                .map(ScoredCandidate::vo).toList();
+
         Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("total", matched.size());
+        resp.put("total", total);
+        resp.put("page", pageNum);
+        resp.put("size", pageSize);
         resp.put("normalizedSkills", targetSkills);
         resp.put("semanticSearchUsed", semanticSearchUsed);
         resp.put("elapsedMs", System.currentTimeMillis() - start);
-        resp.put("items", matched.stream().map(ScoredCandidate::vo).toList());
+        resp.put("items", pagedItems);
         return resp;
     }
 

@@ -166,14 +166,25 @@ def test_api_auth_08_multi_session_concurrent_requests(api_url, student1_session
 
 
 @pytest.mark.auth
-def test_api_auth_09_disabled_account_blocked(api_url, admin_client, ephemeral_student):
-    """API-AUTH-09: 管理员禁用账号后，该账号无法登录"""
+def test_api_auth_09_disabled_account_and_logout_revoke_jwt_immediately(api_url, admin_client, ephemeral_student):
+    """API-AUTH-09 (P0-3): 管理员禁用账号后，不仅无法重登，且禁用前已签发的旧 JWT 立即 401 失效；退出登录亦实时吊销 JWT"""
     uid = ephemeral_student["userId"]
     uname = ephemeral_student["username"]
+    existing_client = ephemeral_student["client"]
+
+    # 禁用前旧 JWT 可正常访问 /auth/me（且不重签新 token）
+    r_me_before = existing_client.get("/auth/me")
+    assert r_me_before.status_code == 200 and r_me_before.json()["code"] == 200
+    assert r_me_before.json()["data"].get("token") is None, "/auth/me 不应重复签发新 72h Token"
 
     r_dis = admin_client.patch(f"/admin/users/{uid}/status", json={"status": 0})
     assert r_dis.status_code == 200 and r_dis.json()["code"] == 200
     try:
+        # 1. 已签发的旧 JWT 必须立即被拦截 (401)
+        r_old_jwt = existing_client.get("/resumes/mine")
+        assert r_old_jwt.status_code == 401, f"账号禁用后旧 JWT 仍然有效: {r_old_jwt.status_code}"
+
+        # 2. 重新登录必须被拒绝
         r_login = requests.post(
             f"{api_url}/auth/login",
             json={"username": uname, "password": "TestPassword123"},
@@ -183,10 +194,21 @@ def test_api_auth_09_disabled_account_blocked(api_url, admin_client, ephemeral_s
     finally:
         admin_client.patch(f"/admin/users/{uid}/status", json={"status": 1})
 
+    # 3. 重新启用后登录并测试主动退出登录吊销 JWT
+    r_re = requests.post(
+        f"{api_url}/auth/login",
+        json={"username": uname, "password": "TestPassword123"},
+        timeout=15,
+    )
+    assert r_re.status_code == 200 and r_re.json()["code"] == 200
+    fresh_client = ApiClient(api_url, r_re.json()["data"]["token"])
+    assert fresh_client.post("/auth/logout").status_code == 200
+    assert fresh_client.get("/resumes/mine").status_code == 401, "退出登录后 JWT 未立即吊销"
+
 
 @pytest.mark.security
 def test_sec_04_06_password_bcrypt_and_no_sensitive_leak(admin_client, student1_client, is_local_target):
-    """SEC-04 / SEC-06: 数据库密码均为 BCrypt 哈希，且接口不泄露 passwordHash/embeddingJson"""
+    """SEC-04 / SEC-06 (P0-5): 数据库密码均为 BCrypt 哈希，接口不泄露 passwordHash / embeddingJson / sourceFilePath"""
     if is_local_target:
         out = run_local_sql("SELECT username, password_hash FROM sys_user;")
         rows = [line.split("\t") for line in out.splitlines() if "\t" in line]
@@ -194,11 +216,15 @@ def test_sec_04_06_password_bcrypt_and_no_sensitive_leak(admin_client, student1_
         for uname, phash in rows:
             assert phash.startswith("$2a$") or phash.startswith("$2b$"), f"账号 {uname} 密码非 BCrypt 哈希！"
 
-    # 管理员用户列表 & 学生简历接口均不可返回密码哈希或原始大向量
+    # 管理员用户列表 & 学生简历接口均不可返回密码哈希、原始大向量或服务器物理文件路径
     u_text = admin_client.get("/admin/users").text
     assert "$2a$" not in u_text and "$2b$" not in u_text, "用户列表接口泄露了密码哈希"
+    assert "passwordHash" not in u_text, "用户列表序列化字段包含 passwordHash"
     r_mine = student1_client.get("/resumes/mine").json()["data"]
-    assert all(x.get("embeddingJson") is None for x in r_mine)
+    assert all(x.get("embeddingJson") is None and "sourceFilePath" not in x for x in r_mine)
+    if r_mine:
+        prof = student1_client.get(f"/resumes/{r_mine[0]['id']}/profile").json()["data"]
+        assert "sourceFilePath" not in prof["resume"], "人才画像泄露了服务器绝对路径 sourceFilePath"
 
 
 @pytest.mark.security
@@ -217,3 +243,71 @@ def test_sec_05_login_brute_force_rate_limit(api_url):
             locked = True
             break
     assert locked, "连续 7 次密码错误未触发防暴力破解锁定保护"
+
+
+@pytest.mark.security
+def test_sec_07_hr_self_publish_and_unpublished_job_enum_blocked(
+    api_url, hr_client, student1_client, anon_client, is_local_target
+):
+    """SEC-07 (P0-1 / P0-2): HR 不可自审上架待审核岗位(403)，未发布岗位对匿名和学生返回 404"""
+    r_create = hr_client.post(
+        "/jobs",
+        json={
+            "title": "自动化安全测试待审核岗位",
+            "jobType": "CAMPUS",
+            "categoryGroup": "互联网与IT技术",
+            "category": "后端开发",
+            "city": "广州",
+            "salaryMin": 12,
+            "salaryMax": 18,
+            "degreeLevel": 2,
+            "description": "自动化测试岗位职责",
+            "requirements": "自动化测试岗位要求",
+            "requiredSkills": ["Java", "Spring Boot"],
+        },
+    )
+    assert r_create.status_code == 200 and r_create.json()["code"] == 200
+    job_id = r_create.json()["data"]["job"]["id"]
+    assert r_create.json()["data"]["job"]["status"] == "PENDING_REVIEW"
+
+    try:
+        # 1. HR 尝试直接 PATCH 为 PUBLISHED 必须 403
+        r_bypass = hr_client.patch(f"/jobs/{job_id}/status", json={"status": "PUBLISHED"})
+        bypass_code = r_bypass.status_code if r_bypass.status_code != 200 else r_bypass.json().get("code")
+        assert bypass_code == 403, f"HR 绕过审核上架未拦截: {r_bypass.status_code} {r_bypass.text}"
+
+        # 2. 匿名用户与学生无法通过 ID 枚举查看未发布岗位 (404)
+        for client_label, cli in [("anon", anon_client), ("student1", student1_client)]:
+            r_det = cli.get(f"/jobs/{job_id}")
+            det_code = r_det.status_code if r_det.status_code != 200 else r_det.json().get("code")
+            assert det_code == 404, f"{client_label} 越权查看待审岗位: {r_det.status_code} {r_det.text}"
+    finally:
+        if is_local_target:
+            run_local_sql(f"DELETE FROM job_skill WHERE job_id={job_id}; DELETE FROM job WHERE id={job_id};")
+
+
+@pytest.mark.security
+def test_sec_08_config_bounds_error_handling_and_sync_logs_rbac(api_url, admin_client, student1_client, anon_client):
+    """SEC-08 (P1-1 / P1-6.2): 配置防 Infinity/未知键、错误路径/坏 JSON 返回 400 非 500、学生禁查同步日志"""
+    # 1. 非法配置值 Infinity / 未知键被拦截
+    r_inf = admin_client.put("/admin/configs", json={"match.weight.semantic": "Infinity"})
+    assert (r_inf.status_code if r_inf.status_code != 200 else r_inf.json().get("code")) == 400
+
+    r_unk = admin_client.put("/admin/configs", json={"malicious.unknown.key": "123"})
+    assert (r_unk.status_code if r_unk.status_code != 200 else r_unk.json().get("code")) == 400
+
+    # 2. 畸形 JSON 与路径类型错误规范返回 400，绝不报 500
+    r_bad_path = anon_client.get("/jobs/not_a_number")
+    assert r_bad_path.status_code == 400, f"非法路径参数应为 400，实际 {r_bad_path.status_code}"
+
+    r_bad_json = requests.post(
+        f"{api_url}/auth/login",
+        data="{invalid-json",
+        headers={"Content-Type": "application/json"},
+        timeout=10,
+    )
+    assert r_bad_json.status_code == 400, f"畸形 JSON 应为 400，实际 {r_bad_json.status_code}"
+
+    # 3. 同步日志仅限 ADMIN/HR 访问
+    r_stu_sync = student1_client.get("/sync/logs")
+    assert r_stu_sync.status_code == 403, f"学生不应能查看系统同步日志: {r_stu_sync.status_code}"

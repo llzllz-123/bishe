@@ -41,7 +41,9 @@ public class HrCandidateController {
             @RequestParam(required = false) String city,
             @RequestParam(required = false) Integer maxSalary,
             @RequestParam(required = false) String jobType,
-            @RequestParam(defaultValue = "relevance") String sortBy) {
+            @RequestParam(defaultValue = "relevance") String sortBy,
+            @RequestParam(defaultValue = "1") Integer page,
+            @RequestParam(defaultValue = "50") Integer size) {
         List<String> skillList = (skills == null || skills.isBlank())
                 ? Collections.emptyList()
                 : Arrays.stream(skills.split("[,，、]"))
@@ -50,6 +52,6 @@ public class HrCandidateController {
                         .toList();
         return ApiResponse.ok(hrCandidateService.searchTalentPool(
                 keyword, skillList, skillMatchMode, minDegreeLevel,
-                minExpYears, maxExpYears, city, maxSalary, jobType, sortBy));
+                minExpYears, maxExpYears, city, maxSalary, jobType, sortBy, page, size));
     }
 }

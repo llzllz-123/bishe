@@ -4,7 +4,7 @@
       <div>
         <h2 style="margin: 0 0 4px; font-size: 19px">企业 HR 投递初筛与面试邀约工作台</h2>
         <p style="margin: 0; font-size: 13px; color: var(--text-muted)">
-          每份收到的简历自动附带六维匹配分与技能差距摘要，支持按匹配分优先排序并一站式推进初筛、面试邀约与录用。
+          每份投递自动附带六维匹配快照与技能差距摘要，支持按匹配分优先排序并一站式推进初筛、面试与录用。
         </p>
       </div>
       <div class="hra-pills">
@@ -15,10 +15,10 @@
       </div>
     </div>
 
-    <div class="boss-card" style="padding: 18px 22px">
+    <div class="boss-card" style="padding: 18px 20px">
       <!-- 筛选条 -->
       <div class="filter-bar">
-        <el-select v-model="filters.jobId" placeholder="筛选投递岗位" clearable style="width: 260px" @change="loadApps">
+        <el-select v-model="filters.jobId" placeholder="筛选投递岗位" clearable class="fb-job" @change="loadApps">
           <el-option v-for="j in myJobs" :key="j.job.id" :value="j.job.id" :label="j.job.title" />
         </el-select>
         <el-select v-model="filters.status" style="width: 140px" @change="loadApps">
@@ -26,8 +26,8 @@
           <el-option value="PENDING" label="待筛选" />
           <el-option value="SCREENED" label="初筛通过" />
           <el-option value="INTERVIEW" label="邀请面试" />
-          <el-option value="OFFER" label="已录用 Offer" />
-          <el-option value="REJECTED" label="不合适" />
+          <el-option value="OFFER" label="已发 Offer" />
+          <el-option value="REJECTED" label="暂不匹配" />
         </el-select>
         <el-radio-group v-model="filters.sortBy" @change="loadApps">
           <el-radio-button value="score">按匹配分优先</el-radio-button>
@@ -44,11 +44,11 @@
           <div class="ca-top">
             <div class="ca-left">
               <div class="ca-avatar">{{ (row.candidateName || '候').slice(0, 1) }}</div>
-              <div>
+              <div style="min-width: 0; flex: 1">
                 <div class="ca-name-row">
                   <strong>{{ row.candidateName }}</strong>
                   <span class="tag-pill teal">{{ row.degreeName }}</span>
-                  <span class="tag-pill">{{ row.schoolName }} · {{ row.major }}</span>
+                  <span class="tag-pill" v-if="row.schoolName">{{ row.schoolName }}<template v-if="row.major"> · {{ row.major }}</template></span>
                   <span class="tag-pill">{{ row.totalExpYears }}年 · 期望 {{ row.expectedCity }} {{ row.expectedSalary }}</span>
                   <el-tag :type="statusType(row.status)" size="small" effect="dark">{{ statusLabel(row.status) }}</el-tag>
                   <el-tag v-if="row.status === 'INTERVIEW' && row.studentConfirmStatus === 'CONFIRMED'" type="success" size="small">
@@ -77,10 +77,42 @@
             </div>
           </div>
 
+          <!-- 面试安排条 -->
           <div v-if="row.status === 'INTERVIEW' && row.interviewTime" class="ca-interview-bar">
             面试安排：<b>{{ row.interviewTime }}</b> · {{ row.interviewLocation }}
             <span v-if="row.interviewNote">（{{ row.interviewNote }}）</span>
           </div>
+
+          <!-- 学生改期诉求显式高亮提示（P0-6 修复：HR 可直接看见学生改期理由与建议时段） -->
+          <el-alert
+            v-if="row.status === 'INTERVIEW' && row.studentConfirmStatus === 'RESCHEDULE'"
+            type="warning"
+            show-icon
+            :closable="false"
+            style="margin-top: 10px"
+            :title="row.latestRescheduleNote || '候选人已申请调整面试时间，请点击下方「调整面试时间」重新约面'"
+          />
+
+          <div v-if="row.hrRemark" class="ca-remark">HR 备注：{{ row.hrRemark }}</div>
+
+          <!-- 折叠全流程时间线 -->
+          <el-collapse v-if="row.timeline?.length" style="margin-top: 10px">
+            <el-collapse-item :title="`查看流程时间线（${row.timeline.length} 条记录）`" :name="row.id">
+              <el-timeline style="padding-left: 6px; margin-top: 6px">
+                <el-timeline-item
+                  v-for="(ev, idx) in row.timeline"
+                  :key="idx"
+                  :timestamp="ev.time"
+                  :type="idx === row.timeline.length - 1 ? 'primary' : 'info'"
+                  placement="top"
+                >
+                  <div style="font-size: 13px; color: var(--text-main)">
+                    <strong>{{ ev.actor }}</strong>：{{ ev.note }}
+                  </div>
+                </el-timeline-item>
+              </el-timeline>
+            </el-collapse-item>
+          </el-collapse>
 
           <!-- 状态流转操作行 -->
           <div class="ca-actions">
@@ -101,25 +133,41 @@
               v-if="['SCREENED', 'INTERVIEW'].includes(row.status)"
               type="success"
               size="small"
-              @click="quickAdvance(row, 'OFFER')"
+              @click="confirmOffer(row)"
             >录用发 Offer</el-button>
             <el-button
               v-if="row.status !== 'REJECTED' && row.status !== 'OFFER'"
               type="danger"
               plain
               size="small"
-              @click="quickAdvance(row, 'REJECTED')"
+              @click="promptReject(row)"
             >标记不合适</el-button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 面试邀约弹窗 -->
-    <el-dialog v-model="interviewModal" title="发送面试邀请" width="500px">
+    <!-- 面试邀约弹窗（使用原生日期时间选择器，杜绝硬编码过期时间） -->
+    <el-dialog v-model="interviewModal" title="发送 / 调整面试邀请" width="min(500px, 92vw)">
+      <el-alert
+        v-if="interviewTarget?.studentConfirmStatus === 'RESCHEDULE' && interviewTarget?.latestRescheduleNote"
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="interviewTarget.latestRescheduleNote"
+        style="margin-bottom: 14px"
+      />
       <el-form :model="interviewForm" label-position="top">
         <el-form-item label="面试时间" required>
-          <el-input v-model="interviewForm.interviewTime" placeholder="例如：2026-12-10 14:30" />
+          <el-date-picker
+            v-model="interviewForm.interviewTime"
+            type="datetime"
+            format="YYYY-MM-DD HH:mm"
+            value-format="YYYY-MM-DD HH:mm"
+            :disabled-date="disablePastDate"
+            placeholder="请选择面试日期与时间"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item label="面试地点 / 视频会议链接" required>
           <el-input v-model="interviewForm.interviewLocation" placeholder="例如：腾讯会议 628-991-304 或 广州市天河区软件园A座12楼" />
@@ -134,45 +182,17 @@
       </template>
     </el-dialog>
 
-    <!-- 候选人画像抽屉 -->
-    <el-drawer v-model="profileDrawer" title="候选人完整人才画像" size="600px">
-      <template v-if="activeProfile">
-        <h3 style="margin: 0 0 6px">{{ activeProfile.resume.candidateName }} · {{ activeProfile.resume.highestDegreeName }}</h3>
-        <p style="font-size: 13px; color: var(--text-secondary)">
-          意向：{{ activeProfile.resume.expectedPosition }} | {{ activeProfile.resume.expectedCity }} |
-          {{ activeProfile.resume.expectedSalaryMin }}-{{ activeProfile.resume.expectedSalaryMax }}K
-        </p>
-        <p style="font-size: 13px; color: #4b5563">{{ activeProfile.resume.profileSummary }}</p>
-        <el-divider />
-        <h4>标准技能（{{ activeProfile.skills?.length || 0 }}）</h4>
-        <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px">
-          <el-tag v-for="s in activeProfile.skills" :key="s.id" size="small">{{ s.normalizedName }} · {{ s.proficiency }}</el-tag>
-        </div>
-        <h4>教育经历</h4>
-        <div v-for="e in activeProfile.educations" :key="e.id" class="p-block">
-          <b>{{ e.schoolName }} · {{ e.major }}（{{ e.degreeName }}）</b>
-          <div style="font-size: 12px; color: var(--text-muted)">{{ e.startDate }} ~ {{ e.endDate }} {{ e.gpaOrRank }}</div>
-        </div>
-        <h4>实习/工作经历</h4>
-        <div v-for="ex in activeProfile.experiences" :key="ex.id" class="p-block">
-          <b>{{ ex.companyName }} · {{ ex.jobTitle }}</b>
-          <div style="font-size: 12.5px; color: #4b5563; margin-top: 4px">{{ ex.description }}</div>
-        </div>
-        <h4>项目经历</h4>
-        <div v-for="p in activeProfile.projects" :key="p.id" class="p-block">
-          <b>{{ p.projectName }}</b>（{{ p.techStack }}）
-          <div style="font-size: 12.5px; color: #4b5563; margin-top: 4px">{{ p.description }}</div>
-          <div v-if="p.achievements" style="font-size: 12px; color: #d97706; margin-top: 3px">成果：{{ p.achievements }}</div>
-        </div>
-      </template>
-    </el-drawer>
+    <!-- 复用共享候选人完整档案抽屉 -->
+    <CandidateProfileDrawer v-model="profileDrawer" :resume-id="profileResumeId" />
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import http from '../api/request'
+import { formatAppStatus, appStatusTagType } from '../constants/enums'
+import CandidateProfileDrawer from '../components/CandidateProfileDrawer.vue'
 
 const loading = ref(false)
 const submitting = ref(false)
@@ -186,22 +206,34 @@ const filters = reactive({
   sortBy: 'score'
 })
 
+function defaultNextInterviewTime() {
+  const d = new Date(Date.now() + 24 * 3600 * 1000)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 10:00`
+}
+
+function disablePastDate(date) {
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  return date.getTime() < today.getTime()
+}
+
 const interviewModal = ref(false)
 const interviewTarget = ref(null)
 const interviewForm = reactive({
-  interviewTime: '2026-12-10 14:30',
-  interviewLocation: '腾讯会议 628-991-304（一面技术面）',
+  interviewTime: defaultNextInterviewTime(),
+  interviewLocation: '腾讯会议（技术初面）',
   interviewNote: '请提前 5 分钟入会，准备介绍核心项目经历。'
 })
 
 const profileDrawer = ref(false)
-const activeProfile = ref(null)
+const profileResumeId = ref(null)
 
 function statusLabel(st) {
-  return { PENDING: '待筛选', SCREENED: '初筛通过', INTERVIEW: '邀请面试', OFFER: '已发 Offer', REJECTED: '不合适' }[st] || st
+  return formatAppStatus(st)
 }
 function statusType(st) {
-  return { PENDING: 'info', SCREENED: 'primary', INTERVIEW: 'warning', OFFER: 'success', REJECTED: 'danger' }[st] || 'info'
+  return appStatusTagType(st)
 }
 
 async function init() {
@@ -226,29 +258,65 @@ async function loadApps() {
   }
 }
 
-async function quickAdvance(row, status) {
-  await http.patch(`/applications/${row.id}/status`, { status })
+async function quickAdvance(row, status, hrRemark = '') {
+  const body = { status }
+  if (hrRemark) body.hrRemark = hrRemark
+  await http.patch(`/applications/${row.id}/status`, body)
   ElMessage.success(`已将 ${row.candidateName} 状态更新为「${statusLabel(status)}」`)
   await loadApps()
 }
 
+async function confirmOffer(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认向候选人「${row.candidateName}」发送「${row.jobTitle}」录用 Offer 意向吗？发送后流程将进入最终录用状态。`,
+      '发送录用 Offer 确认',
+      { type: 'success', confirmButtonText: '确认发送 Offer', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  await quickAdvance(row, 'OFFER')
+}
+
+async function promptReject(row) {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      `确认将候选人「${row.candidateName}」标记为暂不匹配吗？可填写简要评估原因（选填）：`,
+      '标记不合适确认',
+      {
+        type: 'warning',
+        confirmButtonText: '确认标记',
+        cancelButtonText: '取消',
+        inputPlaceholder: '例如：核心技术栈与岗位要求存在差距'
+      }
+    )
+    await quickAdvance(row, 'REJECTED', value || '')
+  } catch {
+    // Cancelled
+  }
+}
+
 function openInterviewModal(row) {
   interviewTarget.value = row
-  interviewForm.interviewTime = row.interviewTime || '2026-12-10 14:30'
-  interviewForm.interviewLocation = row.interviewLocation || '腾讯会议 628-991-304（技术初面）'
+  interviewForm.interviewTime = row.interviewTime || defaultNextInterviewTime()
+  interviewForm.interviewLocation = row.interviewLocation || '腾讯会议（技术初面）'
   interviewForm.interviewNote = row.interviewNote || '请提前 5 分钟入会，重点交流简历核心项目。'
   interviewModal.value = true
 }
 
 async function submitInterview() {
   if (!interviewTarget.value) return
+  if (!interviewForm.interviewTime || !interviewForm.interviewLocation.trim()) {
+    return ElMessage.warning('请完整填写面试时间与面试地点/会议链接')
+  }
   submitting.value = true
   try {
     await http.patch(`/applications/${interviewTarget.value.id}/status`, {
       status: 'INTERVIEW',
       interviewTime: interviewForm.interviewTime,
-      interviewLocation: interviewForm.interviewLocation,
-      interviewNote: interviewForm.interviewNote
+      interviewLocation: interviewForm.interviewLocation.trim(),
+      interviewNote: interviewForm.interviewNote.trim()
     })
     ElMessage.success('面试邀请已发出并同步至学生端时间线')
     interviewModal.value = false
@@ -258,9 +326,9 @@ async function submitInterview() {
   }
 }
 
-async function openProfile(resumeId) {
+function openProfile(resumeId) {
+  profileResumeId.value = resumeId
   profileDrawer.value = true
-  activeProfile.value = await http.get(`/resumes/${resumeId}/profile`)
 }
 
 onMounted(init)
@@ -268,7 +336,7 @@ onMounted(init)
 
 <style scoped>
 .hra-head {
-  padding: 18px 24px;
+  padding: 18px 22px;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -297,6 +365,10 @@ onMounted(init)
   align-items: center;
   margin-bottom: 16px;
 }
+.fb-job {
+  width: 260px;
+  max-width: 100%;
+}
 .cand-app-list {
   display: flex;
   flex-direction: column;
@@ -318,6 +390,7 @@ onMounted(init)
   display: flex;
   gap: 12px;
   flex: 1;
+  min-width: 0;
 }
 .ca-avatar {
   width: 44px;
@@ -390,6 +463,11 @@ onMounted(init)
   font-size: 12.5px;
   color: #92400e;
 }
+.ca-remark {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
 .ca-actions {
   margin-top: 12px;
   padding-top: 10px;
@@ -398,12 +476,15 @@ onMounted(init)
   flex-wrap: wrap;
   gap: 8px;
 }
-.p-block {
-  padding: 10px 12px;
-  background: #f9fafb;
-  border-left: 3px solid var(--brand-primary);
-  border-radius: 0 8px 8px 0;
-  margin-bottom: 10px;
-  font-size: 13px;
+@media (max-width: 720px) {
+  .ca-top {
+    flex-direction: column;
+  }
+  .ca-right {
+    align-self: flex-start;
+  }
+  .fb-job {
+    width: 100%;
+  }
 }
 </style>

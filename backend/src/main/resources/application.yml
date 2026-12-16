@@ -74,8 +74,13 @@ app:
   ai:
     deepseek-api-key: ${DEEPSEEK_API_KEY:}
     timeout-seconds: 45
+  demo:
+    seed-passwords: ${APP_DEMO_SEED_PASSWORDS:true}
+    force-reset-passwords: ${APP_DEMO_FORCE_RESET_PASSWORDS:false}
 
 logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}] %logger{36} - %msg%n"
   level:
     com.bishe.resume: INFO
     org.springframework.ai: WARN

@@ -13,6 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -31,9 +32,13 @@ public class TalentProfileService {
     private final ResumeExperienceMapper experienceMapper;
     private final ResumeProjectMapper projectMapper;
     private final ResumeSkillMapper skillMapper;
+    private final JobApplicationMapper jobApplicationMapper;
+    private final MatchResultMapper matchResultMapper;
+    private final ResumeAdviceMapper resumeAdviceMapper;
     private final SkillNormalizationService skillNormalizationService;
     private final AiGatewayService aiGatewayService;
     private final StringRedisTemplate redisTemplate;
+    private final TransactionTemplate transactionTemplate;
 
     public List<Resume> listMyResumes(Long userId) {
         List<Resume> list = resumeMapper.selectList(new LambdaQueryWrapper<Resume>()
@@ -70,8 +75,22 @@ public class TalentProfileService {
         return vo;
     }
 
-    @Transactional
     public TalentProfileVO saveOrUpdateResumeFromDraft(
+            Long resumeId,
+            Long userId,
+            Long parseTaskId,
+            String sourcePath,
+            String sourceName,
+            String sourceType,
+            String aiModel,
+            ParsedResumeDraft draft) {
+        // Keep DB transaction strictly scoped to local persistence; run Ollama embedding rebuild outside transaction
+        Long savedResumeId = transactionTemplate.execute(status -> persistResumeInTransaction(
+                resumeId, userId, parseTaskId, sourcePath, sourceName, sourceType, aiModel, draft));
+        return rebuildProfileEmbeddingAndCache(savedResumeId);
+    }
+
+    private Long persistResumeInTransaction(
             Long resumeId,
             Long userId,
             Long parseTaskId,
@@ -213,7 +232,7 @@ public class TalentProfileService {
         r.setProfileSummary(nonBlank(draft.getProfileSummary(), buildDefaultSummary(r, seenSkill)));
         resumeMapper.updateById(r);
 
-        return rebuildProfileEmbeddingAndCache(r.getId());
+        return r.getId();
     }
 
     public TalentProfileVO rebuildProfileEmbeddingAndCache(Long resumeId) {
@@ -245,12 +264,7 @@ public class TalentProfileService {
         TalentProfileVO vo = assembleProfile(r, edus, exps, projs, skills);
         vo.setCacheHit(false);
         writeCacheSafely(PROFILE_CACHE_PREFIX + resumeId, vo);
-        try {
-            Set<String> matchKeys = redisTemplate.keys(JobProfileService.MATCH_REC_CACHE_PREFIX + resumeId + ":*");
-            if (matchKeys != null && !matchKeys.isEmpty()) {
-                redisTemplate.delete(matchKeys);
-            }
-        } catch (Exception ignored) {}
+        bumpResumeMatchVersion(resumeId);
         return vo;
     }
 
@@ -284,21 +298,45 @@ public class TalentProfileService {
         if (!Objects.equals(r.getUserId(), user.getUserId()) && !"ADMIN".equals(user.getRole())) {
             throw new BusinessException(403, "无权删除他人简历");
         }
+        Long activeApps = jobApplicationMapper.selectCount(new LambdaQueryWrapper<JobApplication>()
+                .eq(JobApplication::getResumeId, resumeId)
+                .in(JobApplication::getStatus, List.of("PENDING", "SCREENED", "INTERVIEW")));
+        if (activeApps != null && activeApps > 0) {
+            throw new BusinessException(400, "该简历存在进行中的求职投递，暂不可删除");
+        }
         educationMapper.delete(new LambdaQueryWrapper<ResumeEducation>().eq(ResumeEducation::getResumeId, resumeId));
         experienceMapper.delete(new LambdaQueryWrapper<ResumeExperience>().eq(ResumeExperience::getResumeId, resumeId));
         projectMapper.delete(new LambdaQueryWrapper<ResumeProject>().eq(ResumeProject::getResumeId, resumeId));
         skillMapper.delete(new LambdaQueryWrapper<ResumeSkill>().eq(ResumeSkill::getResumeId, resumeId));
+        matchResultMapper.delete(new LambdaQueryWrapper<MatchResult>().eq(MatchResult::getResumeId, resumeId));
+        resumeAdviceMapper.delete(new LambdaQueryWrapper<ResumeAdvice>().eq(ResumeAdvice::getResumeId, resumeId));
+        boolean wasDefault = r.getIsDefault() != null && r.getIsDefault() == 1;
+        Long ownerId = r.getUserId();
         resumeMapper.deleteById(resumeId);
+        if (wasDefault && ownerId != null) {
+            Resume nextDefault = resumeMapper.selectOne(new LambdaQueryWrapper<Resume>()
+                    .eq(Resume::getUserId, ownerId)
+                    .orderByDesc(Resume::getUpdatedAt)
+                    .last("LIMIT 1"));
+            if (nextDefault != null) {
+                nextDefault.setIsDefault(1);
+                resumeMapper.updateById(nextDefault);
+                evictCache(nextDefault.getId());
+            }
+        }
         evictCache(resumeId);
     }
 
     public void evictCache(Long resumeId) {
         try {
             redisTemplate.delete(PROFILE_CACHE_PREFIX + resumeId);
-            Set<String> matchKeys = redisTemplate.keys(JobProfileService.MATCH_REC_CACHE_PREFIX + resumeId + ":*");
-            if (matchKeys != null && !matchKeys.isEmpty()) {
-                redisTemplate.delete(matchKeys);
-            }
+            bumpResumeMatchVersion(resumeId);
+        } catch (Exception ignored) {}
+    }
+
+    private void bumpResumeMatchVersion(Long resumeId) {
+        try {
+            redisTemplate.opsForValue().increment(JobProfileService.MATCH_RESUME_VER_PREFIX + resumeId);
         } catch (Exception ignored) {}
     }
 
@@ -321,7 +359,10 @@ public class TalentProfileService {
             List<ResumeSkill> skills) {
         boolean hasVec = r.getEmbeddingJson() != null && r.getEmbeddingJson().length() > 20;
         Resume safe = JsonUtil.fromJson(JsonUtil.toJson(r), Resume.class);
-        if (safe != null) safe.setEmbeddingJson(null);
+        if (safe != null) {
+            safe.setEmbeddingJson(null);
+            safe.setSourceFilePath(null);
+        }
 
         TalentProfileVO vo = new TalentProfileVO();
         vo.setResume(safe);

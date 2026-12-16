@@ -21,5 +21,11 @@ frontend/.vite/
 # OS & misc
 .DS_Store
 Thumbs.db
+*.bak
 reverse_analysis/
 开题与任务书参考示例/
+
+# Python / Pytest
+.pytest_cache/
+tests/__pycache__/
+tests/junit-report.xml

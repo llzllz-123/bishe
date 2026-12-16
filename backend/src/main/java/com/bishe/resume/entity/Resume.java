@@ -3,6 +3,7 @@ package com.bishe.resume.entity;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -18,6 +19,7 @@ public class Resume {
     private Integer isDefault;
     private Integer isPublic;
     private Long parseTaskId;
+    @JsonIgnore
     private String sourceFilePath;
     private String sourceFileName;
     private String sourceFileType;
@@ -42,6 +44,7 @@ public class Resume {
     private String profileSummary;
     private Integer completenessScore;
     private String contentHash;
+    @JsonIgnore
     private String embeddingJson;
     private String embeddingModel;
     private String aiModel;

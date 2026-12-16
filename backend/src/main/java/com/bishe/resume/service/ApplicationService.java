@@ -30,6 +30,13 @@ import java.util.stream.Collectors;
 public class ApplicationService {
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private static final Set<String> VALID_HR_STATUSES = Set.of("PENDING", "SCREENED", "INTERVIEW", "OFFER", "REJECTED");
+    private static final Map<String, Set<String>> ALLOWED_STATUS_TRANSITIONS = Map.of(
+            "PENDING", Set.of("PENDING", "SCREENED", "INTERVIEW", "OFFER", "REJECTED"),
+            "SCREENED", Set.of("SCREENED", "INTERVIEW", "OFFER", "REJECTED"),
+            "INTERVIEW", Set.of("INTERVIEW", "OFFER", "REJECTED"),
+            "OFFER", Set.of("OFFER"),
+            "REJECTED", Set.of("REJECTED")
+    );
 
     private final JobApplicationMapper applicationMapper;
     private final JobMapper jobMapper;
@@ -92,8 +99,8 @@ public class ApplicationService {
         app.setTimelineJson(JsonUtil.toJson(timeline));
         applicationMapper.insert(app);
 
+        jobMapper.incrementApplyCount(jobId);
         job.setApplyCount((job.getApplyCount() == null ? 0 : job.getApplyCount()) + 1);
-        jobMapper.updateById(job);
 
         jobService.recordBehavior(studentUserId, jobId, "APPLY");
         jobProfileService.evictResumeMatchCaches(resume.getId());
@@ -202,25 +209,39 @@ public class ApplicationService {
      * HR views received applications with candidate match score snapshot & skill gap summary.
      */
     public Map<String, Object> listHrApplications(Long jobId, String status, String sortBy, CurrentUser hr) {
-        LambdaQueryWrapper<JobApplication> qw = new LambdaQueryWrapper<>();
+        LambdaQueryWrapper<JobApplication> baseQw = new LambdaQueryWrapper<>();
         if (!"ADMIN".equals(hr.getRole())) {
-            qw.eq(JobApplication::getHrUserId, hr.getUserId());
+            baseQw.eq(JobApplication::getHrUserId, hr.getUserId());
         }
         if (jobId != null) {
-            qw.eq(JobApplication::getJobId, jobId);
-        }
-        if (status != null && !status.isBlank() && !"ALL".equalsIgnoreCase(status)) {
-            qw.eq(JobApplication::getStatus, status.trim().toUpperCase(Locale.ROOT));
+            baseQw.eq(JobApplication::getJobId, jobId);
         }
         if ("score".equalsIgnoreCase(sortBy)) {
-            qw.orderByDesc(JobApplication::getMatchScoreSnapshot).orderByDesc(JobApplication::getCreatedAt);
+            baseQw.orderByDesc(JobApplication::getMatchScoreSnapshot).orderByDesc(JobApplication::getCreatedAt);
         } else {
-            qw.orderByDesc(JobApplication::getUpdatedAt);
+            baseQw.orderByDesc(JobApplication::getUpdatedAt);
         }
 
-        List<JobApplication> apps = applicationMapper.selectList(qw);
+        // Compute status counts BEFORE applying status filter so tab counters remain accurate
+        List<JobApplication> allApps = applicationMapper.selectList(baseQw);
+        Map<String, Long> counts = emptyStatusCounts();
+        for (JobApplication a : allApps) {
+            counts.merge(a.getStatus(), 1L, Long::sum);
+        }
+
+        String filterStatus = (status != null && !status.isBlank() && !"ALL".equalsIgnoreCase(status))
+                ? status.trim().toUpperCase(Locale.ROOT)
+                : "";
+        List<JobApplication> apps = filterStatus.isEmpty()
+                ? allApps
+                : allApps.stream().filter(a -> filterStatus.equals(a.getStatus())).toList();
+
         if (apps.isEmpty()) {
-            return Map.of("total", 0, "items", List.of(), "statusCounts", emptyStatusCounts());
+            Map<String, Object> emptyResp = new LinkedHashMap<>();
+            emptyResp.put("total", 0);
+            emptyResp.put("statusCounts", counts);
+            emptyResp.put("items", List.of());
+            return emptyResp;
         }
 
         Set<Long> jobIds = apps.stream().map(JobApplication::getJobId).collect(Collectors.toSet());
@@ -240,15 +261,16 @@ public class ApplicationService {
                         .in(MatchResult::getJobId, jobIds)
         ).stream().collect(Collectors.toMap(m -> m.getResumeId() + ":" + m.getJobId(), m -> m, (a, b) -> a));
 
-        Map<String, Long> counts = emptyStatusCounts();
         List<Map<String, Object>> items = new ArrayList<>();
         for (JobApplication app : apps) {
-            counts.merge(app.getStatus(), 1L, Long::sum);
             Job j = jobMap.get(app.getJobId());
             Resume r = resumeMap.get(app.getResumeId());
             List<ResumeEducation> edus = eduMap.getOrDefault(app.getResumeId(), List.of());
             List<ResumeSkill> skills = skillMap.getOrDefault(app.getResumeId(), List.of());
             MatchResult mr = matchMap.get(app.getResumeId() + ":" + app.getJobId());
+            List<Map<String, Object>> timeline = parseTimeline(app.getTimelineJson());
+            String latestRescheduleNote = extractLatestStudentNote(timeline, "INTERVIEW_RESCHEDULE");
+            String latestStudentNote = extractLatestStudentNote(timeline, null);
 
             Map<String, Object> vo = new LinkedHashMap<>();
             vo.put("id", app.getId());
@@ -274,8 +296,10 @@ public class ApplicationService {
             vo.put("interviewLocation", nvl(app.getInterviewLocation(), ""));
             vo.put("interviewNote", nvl(app.getInterviewNote(), ""));
             vo.put("studentConfirmStatus", app.getStudentConfirmStatus());
+            vo.put("latestRescheduleNote", latestRescheduleNote);
+            vo.put("latestStudentNote", latestStudentNote);
             vo.put("hrRemark", nvl(app.getHrRemark(), ""));
-            vo.put("timeline", parseTimeline(app.getTimelineJson()));
+            vo.put("timeline", timeline);
             vo.put("createdAt", app.getCreatedAt() == null ? "" : app.getCreatedAt().format(DT_FMT));
             vo.put("updatedAt", app.getUpdatedAt() == null ? "" : app.getUpdatedAt().format(DT_FMT));
             items.add(vo);
@@ -286,6 +310,21 @@ public class ApplicationService {
         resp.put("statusCounts", counts);
         resp.put("items", items);
         return resp;
+    }
+
+    private String extractLatestStudentNote(List<Map<String, Object>> timeline, String exactStatus) {
+        if (timeline == null || timeline.isEmpty()) return "";
+        for (int i = timeline.size() - 1; i >= 0; i--) {
+            Map<String, Object> ev = timeline.get(i);
+            String st = String.valueOf(ev.getOrDefault("status", ""));
+            boolean match = exactStatus != null
+                    ? exactStatus.equals(st)
+                    : ("INTERVIEW_RESCHEDULE".equals(st) || "INTERVIEW_CONFIRMED".equals(st));
+            if (match) {
+                return String.valueOf(ev.getOrDefault("note", ""));
+            }
+        }
+        return "";
     }
 
     /**
@@ -308,6 +347,11 @@ public class ApplicationService {
         String st = targetStatus == null ? "" : targetStatus.trim().toUpperCase(Locale.ROOT);
         if (!VALID_HR_STATUSES.contains(st)) {
             throw new BusinessException(400, "非法投递状态: " + targetStatus);
+        }
+        String current = app.getStatus() == null ? "PENDING" : app.getStatus().trim().toUpperCase(Locale.ROOT);
+        Set<String> allowed = ALLOWED_STATUS_TRANSITIONS.getOrDefault(current, Set.of());
+        if (!allowed.contains(st)) {
+            throw new BusinessException(400, "当前状态 [" + current + "] 不可流转至 [" + st + "]");
         }
 
         app.setStatus(st);
@@ -429,7 +473,7 @@ public class ApplicationService {
                 return LocalDateTime.parse(clean, DateTimeFormatter.ofPattern(pat));
             } catch (Exception ignored) {}
         }
-        return LocalDateTime.now().plusDays(2);
+        throw new BusinessException(400, "面试时间格式不正确，请使用 yyyy-MM-dd HH:mm 格式");
     }
 
     private String resolveActorName(CurrentUser user) {
